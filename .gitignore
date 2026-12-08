@@ -20,7 +20,28 @@ Cargo.lock.bak
 *.vault
 *.pem
 *.key
+*.pfx
+*.p12
+*.jks
+*.keystore
+*.crt
+*.cer
+*.der
+*.p8
+*.p7b
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
 api-token.txt
+.env
+.env.*
+!.env.example
+secrets/
+.secrets/
+credentials*
+*.token
+*.secret
 
 # Benchmark & diagnostic outputs
 *benchmark*.json
