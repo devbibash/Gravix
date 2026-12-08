@@ -35,7 +35,10 @@ jobs:
 
       - name: Clippy (capture)
         continue-on-error: true
-        run: cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee clippy.log
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee clippy.log
 
       - name: Clippy annotations
         if: always()
@@ -43,16 +46,19 @@ jobs:
           {
             echo "## clippy (${{ matrix.os }})"
             echo '```'
-            grep -B 1 -A 8 -E "^error(\[E[0-9]+\])?:" clippy.log | head -150
+            tail -120 clippy.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          grep -E "^error(\[E[0-9]+\])?:" clippy.log | head -8 | while IFS= read -r line; do
+          tail -8 clippy.log | while IFS= read -r line; do
             echo "::error::$line"
           done
 
       - name: Test (capture)
         continue-on-error: true
-        run: cargo test --workspace 2>&1 | tee test.log
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee test.log
 
       - name: Test annotations
         if: always()
