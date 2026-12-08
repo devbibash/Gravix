@@ -16,9 +16,9 @@ use gravix_protocols::{
     ProbeMetadata, ProtocolError, Validators,
 };
 use gravix_storage::{
-    decrypt_file_hybrid, encrypt_file_hybrid, DataAllowanceRecord, Database, DownloadId,
-    DownloadRecord, DownloadStatus, HybridKeyPair, NetworkContributionRecord, QueueRuleRecord,
-    SidecarState,
+    decrypt_file_hybrid, encrypt_file_hybrid, AllowancePeriod, DataAllowanceRecord, Database,
+    DownloadId, DownloadRecord, DownloadStatus, HybridKeyPair, NetworkContributionRecord,
+    QueueRuleRecord, SidecarState,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -183,6 +183,31 @@ impl DownloadEngine {
         self.db.upsert_allowance(&record)?;
         self.limits.set_allowance(record);
         Ok(())
+    }
+
+    /// Set a network's allowance limit (0 = unlimited), keeping the usage already
+    /// counted in the current period, and persist it.
+    pub fn set_allowance_limit(
+        &self,
+        adapter_id: &str,
+        period: AllowancePeriod,
+        limit_bytes: u64,
+    ) -> EngineResult<()> {
+        let rec = self
+            .limits
+            .set_allowance_limit(adapter_id, period, limit_bytes, Utc::now());
+        self.db.upsert_allowance(&rec)?;
+        Ok(())
+    }
+
+    /// The configured global speed cap, ignoring slow mode (`None` = unlimited).
+    pub fn global_cap_bps(&self) -> Option<u64> {
+        self.limits.global_cap_bps()
+    }
+
+    /// The speed cap slow mode applies when switched on.
+    pub fn slow_mode_cap_bps(&self) -> u64 {
+        self.limits.slow_mode_cap_bps()
     }
 
     pub fn list_allowances(&self) -> Vec<DataAllowanceRecord> {

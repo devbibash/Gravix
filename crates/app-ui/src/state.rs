@@ -166,6 +166,9 @@ pub struct UiState {
     pub schedule_open: bool,
     pub global_cap_kbps: u64,
     pub slow_mode_cap_kbps: u64,
+    /// Name and on/off state of the saved queue rule being edited (kept on Apply).
+    pub queue_rule_name: String,
+    pub queue_enabled: bool,
     pub queue_max_concurrent: usize,
     pub queue_days_mask: u8,
     pub queue_start_hour: u16,
@@ -201,6 +204,8 @@ impl UiState {
             schedule_open: false,
             global_cap_kbps: 0,
             slow_mode_cap_kbps: 256,
+            queue_rule_name: "Default".to_string(),
+            queue_enabled: true,
             queue_max_concurrent: 2,
             queue_days_mask: 0b0111_1111,
             queue_start_hour: 0,

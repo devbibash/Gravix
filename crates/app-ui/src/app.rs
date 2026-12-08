@@ -18,9 +18,9 @@ use egui::{
     ScrollArea, Sense, Stroke, Ui,
 };
 use gravix_core_engine::{
-    period_start_for, AddDownloadRequest, AllowancePeriod, DataAllowanceRecord, DownloadEngine,
-    DownloadId, DownloadRecord, DownloadStatus, EngineEvent, LogLevel, OsShutdownHook,
-    QueueRuleRecord, HOST_REJECTED_NOTE, PQ_SUITE_LABEL,
+    AddDownloadRequest, AllowancePeriod, DataAllowanceRecord, DownloadEngine, DownloadId,
+    DownloadRecord, DownloadStatus, EngineEvent, LogLevel, OsShutdownHook, QueueRuleRecord,
+    HOST_REJECTED_NOTE, PQ_SUITE_LABEL,
 };
 use gravix_net_bind::{
     list_adapters, probe_adapter_health, AdapterEvent, AdapterInfo, AdapterMonitor, BoundConnector,
@@ -296,6 +296,40 @@ impl GravixApp {
         }
     }
 
+    /// Open Schedule with the settings currently in effect, so Apply never
+    /// overwrites saved limits or queue rules with the dialog's defaults.
+    fn open_schedule_dialog(&mut self) {
+        let s = &mut self.state;
+
+        s.global_cap_kbps = self.engine.global_cap_bps().map_or(0, |bps| bps / 1024);
+        s.slow_mode_cap_kbps = (self.engine.slow_mode_cap_bps() / 1024).max(16);
+
+        s.allowance_limit_mib = self
+            .engine
+            .list_allowances()
+            .into_iter()
+            .filter(|a| a.period == AllowancePeriod::Daily)
+            .map(|a| (a.adapter_id, a.limit_bytes / (1024 * 1024)))
+            .collect();
+
+        if let Some(rule) = self
+            .engine
+            .list_queue_rules()
+            .ok()
+            .and_then(|rules| rules.into_iter().next())
+        {
+            s.queue_rule_name = rule.name;
+            s.queue_enabled = rule.enabled;
+            s.queue_max_concurrent = rule.max_concurrent.max(1);
+            s.queue_days_mask = rule.days_mask;
+            s.queue_start_hour = (rule.start_minute / 60).min(23);
+            s.queue_end_hour = rule.end_minute.div_ceil(60).clamp(1, 24);
+            s.queue_shutdown_when_done = rule.shutdown_when_done;
+        }
+
+        s.schedule_open = true;
+    }
+
     fn render_toolbar(&mut self, ui: &mut Ui) {
         let dir_layout = match self.state.layout_dir {
             LayoutDir::Ltr => Layout::left_to_right(Align::Center),
@@ -361,7 +395,7 @@ impl GravixApp {
             )
             .clicked()
             {
-                self.state.schedule_open = true;
+                self.open_schedule_dialog();
             }
 
             // Right-aligned Security & Settings buttons
@@ -1883,20 +1917,28 @@ impl GravixApp {
                                 self.state.slow_mode,
                                 Some(self.state.slow_mode_cap_kbps * 1024),
                             );
-                            let now = chrono::Utc::now();
+                            // Only the limit changes; today's usage is kept by the engine.
+                            let existing: std::collections::HashSet<String> = self
+                                .engine
+                                .list_allowances()
+                                .into_iter()
+                                .map(|a| a.adapter_id)
+                                .collect();
                             for (adapter_id, &mib) in &self.state.allowance_limit_mib {
-                                let _ = self.engine.set_allowance(DataAllowanceRecord {
-                                    adapter_id: adapter_id.clone(),
-                                    period: AllowancePeriod::Daily,
-                                    limit_bytes: mib * 1024 * 1024,
-                                    used_bytes: 0,
-                                    period_start_utc: period_start_for(AllowancePeriod::Daily, now),
-                                });
+                                // Skip "unlimited" for networks that never had a limit.
+                                if mib == 0 && !existing.contains(adapter_id) {
+                                    continue;
+                                }
+                                let _ = self.engine.set_allowance_limit(
+                                    adapter_id,
+                                    AllowancePeriod::Daily,
+                                    mib * 1024 * 1024,
+                                );
                             }
                             let _ = self.engine.save_queue_rule(&QueueRuleRecord {
-                                name: "Default".to_string(),
+                                name: self.state.queue_rule_name.clone(),
                                 max_concurrent: self.state.queue_max_concurrent,
-                                enabled: true,
+                                enabled: self.state.queue_enabled,
                                 days_mask: self.state.queue_days_mask,
                                 start_minute: self.state.queue_start_hour * 60,
                                 end_minute: self.state.queue_end_hour * 60,

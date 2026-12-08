@@ -143,6 +143,54 @@ impl LimitsController {
             .insert(record.adapter_id.clone(), record);
     }
 
+    /// Change a network's allowance limit without touching what it has already used
+    /// in the current period. Usage only resets when the period itself changes (or
+    /// on the normal rollover), so editing a limit can never wipe today's count.
+    pub fn set_allowance_limit(
+        &self,
+        adapter_id: &str,
+        period: AllowancePeriod,
+        limit_bytes: u64,
+        now: DateTime<Utc>,
+    ) -> DataAllowanceRecord {
+        let mut g = self.inner.lock().expect("limits mutex poisoned");
+        let rec = match g.allowances.get_mut(adapter_id) {
+            Some(existing) if existing.period == period => {
+                maybe_rollover(existing, now);
+                existing.limit_bytes = limit_bytes;
+                existing.clone()
+            }
+            _ => {
+                let fresh = DataAllowanceRecord {
+                    adapter_id: adapter_id.to_string(),
+                    period,
+                    limit_bytes,
+                    used_bytes: 0,
+                    period_start_utc: period_start_for(period, now),
+                };
+                g.allowances.insert(adapter_id.to_string(), fresh.clone());
+                fresh
+            }
+        };
+        rec
+    }
+
+    /// The configured global speed cap, ignoring slow mode (`None` = unlimited).
+    pub fn global_cap_bps(&self) -> Option<u64> {
+        self.inner
+            .lock()
+            .expect("limits mutex poisoned")
+            .global_cap_bps
+    }
+
+    /// The speed cap slow mode applies when it is switched on.
+    pub fn slow_mode_cap_bps(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("limits mutex poisoned")
+            .slow_mode_cap_bps
+    }
+
     pub fn load_allowances(&self, records: Vec<DataAllowanceRecord>) {
         let now = Utc::now();
         let mut g = self.inner.lock().expect("limits mutex poisoned");
@@ -326,5 +374,27 @@ mod tests {
         };
         maybe_rollover(&mut stale, now);
         assert_eq!(stale.used_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn changing_allowance_limit_keeps_todays_usage() {
+        let ctrl = LimitsController::new();
+        let now = Utc::now();
+        ctrl.set_allowance_limit("wifi", AllowancePeriod::Daily, 1000, now);
+        assert!(!ctrl.consume("wifi", 700).await);
+
+        // Raising the limit keeps the 700 bytes already used today.
+        let rec = ctrl.set_allowance_limit("wifi", AllowancePeriod::Daily, 2000, now);
+        assert_eq!(rec.used_bytes, 700);
+        assert_eq!(rec.limit_bytes, 2000);
+        assert_eq!(ctrl.total_remaining_today(), Some(1300));
+
+        // Lowering it below today's usage leaves the network exhausted, not reset.
+        ctrl.set_allowance_limit("wifi", AllowancePeriod::Daily, 500, now);
+        assert!(ctrl.is_allowance_exhausted("wifi"));
+
+        // A brand-new network starts at zero usage.
+        let fresh = ctrl.set_allowance_limit("lan", AllowancePeriod::Daily, 100, now);
+        assert_eq!(fresh.used_bytes, 0);
     }
 }
