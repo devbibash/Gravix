@@ -1,5 +1,6 @@
 pub mod error;
 pub mod filename;
+pub mod gdrive;
 pub mod http_client;
 pub mod pq_tls;
 pub mod range;

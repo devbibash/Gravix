@@ -48,7 +48,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 # Post-quantum hybrid cryptography & security (FIPS 203 ML-KEM-768 + X25519 + ChaCha20-Poly1305)
-fips203 = "0.4"
+fips203 = "0.5"
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"

@@ -57,6 +57,7 @@ impl HttpSource {
             ));
         }
         let parsed = Url::parse(url).map_err(|e| ProtocolError::InvalidUrl(e.to_string()))?;
+        let parsed = crate::gdrive::drive_direct_url(&parsed).unwrap_or(parsed);
         match parsed.scheme() {
             "https" => Ok(Self {
                 url: parsed,

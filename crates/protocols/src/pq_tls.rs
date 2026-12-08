@@ -1,14 +1,14 @@
 //! Post-Quantum Hybrid TLS 1.3 Key Exchange (`X25519MLKEM768`, IANA `0x11ec`).
 //!
-//! Implements `draft-kwiatkowski-tls-ecdhe-mlkem-03` (`X25519MLKEM768`) on top of
-//! `rustls::crypto::ring::default_provider()`, giving Gravix real post-quantum hybrid
-//! TLS 1.3 transport protection with seamless classical ECDHE fallback.
+//! Implements `X25519MLKEM768` from `draft-ietf-tls-ecdhe-mlkem` on top of
+//! `rustls::crypto::ring::default_provider()` (ring ships no ML-KEM). The X25519 half is also
+//! offered as its own key share, so non-PQ servers finish without a HelloRetryRequest.
 
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, KeyGen, SerDes};
 use rand_core::{OsRng, RngCore};
 use rustls::crypto::{ActiveKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup};
-use rustls::{Error as TlsError, NamedGroup, PeerMisbehaved};
+use rustls::{Error as TlsError, NamedGroup, PeerMisbehaved, ProtocolVersion};
 use std::sync::Arc;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::Zeroizing;
@@ -55,7 +55,7 @@ impl SupportedKxGroup for X25519MlKem768Group {
         let x_sk = X25519Secret::from(*x_seed);
         let x_pk = X25519Public::from(&x_sk);
 
-        // Per draft-kwiatkowski-tls-ecdhe-mlkem-03 Section 3:
+        // Per draft-ietf-tls-ecdhe-mlkem:
         // client KeyShareEntry = mlkem768_ek (1184) || x25519_pk (32)
         let mut combined_pub = Vec::with_capacity(CLIENT_SHARE_LEN);
         combined_pub.extend_from_slice(&mlkem_ek.into_bytes());
@@ -70,6 +70,11 @@ impl SupportedKxGroup for X25519MlKem768Group {
 
     fn name(&self) -> NamedGroup {
         pq_hybrid_named_group()
+    }
+
+    // Hybrid groups exist only in TLS 1.3; never advertise them in a TLS 1.2 handshake.
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        version == ProtocolVersion::TLSv1_3
     }
 }
 
@@ -107,14 +112,7 @@ impl ActiveKeyExchange for ActiveHybridKx {
             .map_err(|_| TlsError::from(PeerMisbehaved::InvalidKeyShare))?;
         let mlkem_ss_bytes = Zeroizing::new(mlkem_ss.into_bytes());
 
-        let x_sk = X25519Secret::from(*self.x25519_sk);
-        let peer_x_pk = X25519Public::from(peer_x_bytes);
-        let x_ss = Zeroizing::new(x_sk.diffie_hellman(&peer_x_pk).to_bytes());
-
-        // Reject all-zero X25519 shared secret per RFC 8446 Section 7.4.2
-        if x_ss.iter().all(|&b| b == 0) {
-            return Err(TlsError::from(PeerMisbehaved::InvalidKeyShare));
-        }
+        let x_ss = x25519_shared(&self.x25519_sk, peer_x_bytes)?;
 
         // Combined shared secret = mlkem768_ss (32) || x25519_ss (32)
         let mut combined_ss = Zeroizing::new([0u8; 64]);
@@ -124,6 +122,21 @@ impl ActiveKeyExchange for ActiveHybridKx {
         Ok(SharedSecret::from(&combined_ss[..]))
     }
 
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        Some((NamedGroup::X25519, &self.combined_pub[ml_kem_768::EK_LEN..]))
+    }
+
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> Result<SharedSecret, TlsError> {
+        let peer: [u8; 32] = peer_pub_key
+            .try_into()
+            .map_err(|_| TlsError::from(PeerMisbehaved::InvalidKeyShare))?;
+        let x_ss = x25519_shared(&self.x25519_sk, peer)?;
+        Ok(SharedSecret::from(&x_ss[..]))
+    }
+
     fn pub_key(&self) -> &[u8] {
         &self.combined_pub
     }
@@ -131,6 +144,19 @@ impl ActiveKeyExchange for ActiveHybridKx {
     fn group(&self) -> NamedGroup {
         pq_hybrid_named_group()
     }
+}
+
+fn x25519_shared(sk: &[u8; 32], peer: [u8; 32]) -> Result<Zeroizing<[u8; 32]>, TlsError> {
+    let x_ss = Zeroizing::new(
+        X25519Secret::from(*sk)
+            .diffie_hellman(&X25519Public::from(peer))
+            .to_bytes(),
+    );
+    // Reject all-zero X25519 shared secret per RFC 8446 Section 7.4.2
+    if x_ss.iter().all(|&b| b == 0) {
+        return Err(TlsError::from(PeerMisbehaved::InvalidKeyShare));
+    }
+    Ok(x_ss)
 }
 
 /// Simulate server-side encapsulation for unit-testing `X25519MlKem768Group`.
@@ -177,5 +203,21 @@ mod tests {
         // Reject malformed server share length
         let kx2 = X25519MlKem768Group.start().unwrap();
         assert!(kx2.complete(&[0u8; 64]).is_err());
+
+        // Classical X25519 share is offered separately and completes on its own
+        let kx3 = X25519MlKem768Group.start().unwrap();
+        let (group, x_pub) = kx3.hybrid_component().unwrap();
+        assert_eq!(group, NamedGroup::X25519);
+        let srv_sk = X25519Secret::from([7u8; 32]);
+        let x_pub: [u8; 32] = x_pub.try_into().unwrap();
+        let expected = srv_sk.diffie_hellman(&X25519Public::from(x_pub));
+        let srv_pk = X25519Public::from(&srv_sk);
+        let got = kx3.complete_hybrid_component(srv_pk.as_bytes()).unwrap();
+        assert_eq!(got.secret_bytes(), expected.as_bytes());
+
+        // All-zero (small-order) peer key is rejected; group is TLS 1.3 only
+        let kx4 = X25519MlKem768Group.start().unwrap();
+        assert!(kx4.complete_hybrid_component(&[0u8; 32]).is_err());
+        assert!(!X25519MlKem768Group.usable_for_version(ProtocolVersion::TLSv1_2));
     }
 }
