@@ -11,6 +11,7 @@ futures-util.workspace = true
 gravix-net-bind = { path = "../net-bind" }
 gravix-protocols = { path = "../protocols" }
 gravix-storage = { path = "../storage" }
+librqbit.workspace = true
 hex.workspace = true
 serde.workspace = true
 sha2.workspace = true

@@ -41,3 +41,4 @@ This file is updated at each milestone as crates are added.
 | `zeroize` | Apache-2.0 OR MIT | Deterministic secret key memory zeroization |
 | `rand_core` | MIT OR Apache-2.0 | OS CSPRNG traits |
 | `tempfile` | MIT OR Apache-2.0 | Temporary directories in tests |
+| `librqbit` | Apache-2.0 | BitTorrent engine for magnet links and `.torrent` files |

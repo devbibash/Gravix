@@ -8,6 +8,7 @@ pub mod limits;
 pub mod multi_chunk;
 pub mod queue;
 pub mod scheduler;
+pub mod torrent;
 
 pub use adaptive::{AdaptiveConfig, AdaptiveController, ScaleDecision, MAX_STREAMS_PER_NETWORK};
 pub use benchmark::{

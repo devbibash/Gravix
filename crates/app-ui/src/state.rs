@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use egui::Color32;
 use gravix_core_engine::{DownloadId, DownloadRecord, DownloadStatus, LogLevel};
 use gravix_net_bind::{AdapterHealth, AdapterInfo, AdapterKind};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +155,8 @@ pub struct UiState {
     pub filter: SidebarFilter,
     pub sort_order: SortOrder,
     pub selected_download: Option<DownloadId>,
+    /// Extra rows picked with Ctrl+click or Ctrl+A for bulk actions.
+    pub checked: HashSet<DownloadId>,
     pub progress_window_id: Option<DownloadId>,
     pub progress_tab: ProgressTab,
     pub adapters: Vec<AdapterCardState>,
@@ -186,7 +188,7 @@ pub struct UiState {
     pub report_dialog_open: bool,
     /// Download waiting for the user to confirm its removal, and whether its
     /// downloaded file should be deleted too.
-    pub confirm_remove: Option<(DownloadId, bool)>,
+    pub confirm_remove: Option<(Vec<DownloadId>, bool)>,
     pub report_text: String,
     pub slow_mode: bool,
 }
@@ -199,6 +201,7 @@ impl UiState {
             filter: SidebarFilter::Status(StatusFilter::All),
             sort_order: SortOrder::DateAdded,
             selected_download: None,
+            checked: HashSet::new(),
             progress_window_id: None,
             progress_tab: ProgressTab::Overview,
             adapters: Vec::new(),
@@ -229,6 +232,17 @@ impl UiState {
             report_text: String::new(),
             slow_mode: false,
         }
+    }
+
+    /// Downloads the toolbar acts on: every Ctrl-picked row plus the focused one.
+    pub fn selected_ids(&self) -> Vec<DownloadId> {
+        let mut ids: Vec<DownloadId> = self.checked.iter().copied().collect();
+        if let Some(sel) = self.selected_download {
+            if !self.checked.contains(&sel) {
+                ids.push(sel);
+            }
+        }
+        ids
     }
 
     pub fn upsert_adapter(&mut self, info: AdapterInfo) {

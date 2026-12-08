@@ -42,4 +42,4 @@ UI strings live in `i18n/`. Copy `en-US.json` to your locale (for example `ne-NP
 
 ## License
 
-By contributing, you agree that your work is dual-licensed under MIT OR Apache-2.0, the same terms as the project.
+By contributing, you agree that your work is licensed under the [MIT License](LICENSE), the same as the project.

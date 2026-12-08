@@ -27,6 +27,9 @@ pub enum EngineError {
     #[error("{0}")]
     NoNetworkAvailable(String),
 
+    #[error("torrent error: {0}")]
+    Torrent(String),
+
     #[error("stream ended prematurely: received {received} of {expected} bytes")]
     PrematureEof { received: u64, expected: u64 },
 }

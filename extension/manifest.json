@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Gravix Downloader",
+  "version": "0.1.0",
+  "description": "Send downloads to Gravix, with your browser login, so they use every network at once.",
+  "icons": { "128": "icon-128.png" },
+  "permissions": ["contextMenus", "downloads", "cookies", "storage"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "options_ui": { "page": "options.html", "open_in_tab": false },
+  "browser_specific_settings": {
+    "gecko": { "id": "gravix@devbibash.github.io", "strict_min_version": "121.0" }
+  }
+}

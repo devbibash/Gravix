@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Gravix settings</title>
+  <style>
+    body { font: 14px system-ui, sans-serif; margin: 16px; min-width: 320px; color: #1f2937; }
+    label { display: block; margin: 12px 0 4px; }
+    input[type=number] { width: 80px; }
+    textarea { width: 100%; height: 72px; box-sizing: border-box; }
+    .hint { color: #6b7280; font-size: 12px; }
+    #status { margin-top: 12px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <label><input type="checkbox" id="capture"> Send browser downloads to Gravix</label>
+
+  <label for="minSizeMb">Skip files smaller than (MB)</label>
+  <input type="number" id="minSizeMb" min="0" step="1">
+
+  <label for="excludedSites">Never capture from these sites</label>
+  <textarea id="excludedSites" placeholder="example.com, mail.google.com"></textarea>
+  <div class="hint">Separate sites with commas or new lines. Subdomains are included.</div>
+
+  <div id="status" role="status" aria-live="polite"></div>
+  <script src="options.js"></script>
+</body>
+</html>

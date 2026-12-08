@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod browser_link;
 mod fonts;
 mod format;
 mod i18n;
@@ -86,6 +87,7 @@ fn main() -> eframe::Result<()> {
 
     let rt_handle = rt.handle().clone();
     let default_dir = default_download_dir();
+    rt.spawn(browser_link::serve(engine.clone(), default_dir.clone()));
 
     eframe::run_native(
         "Gravix Downloader",

@@ -9,6 +9,7 @@ use crate::multi_chunk::{
 };
 use crate::queue::{QueueEvaluator, ShutdownHook};
 use crate::scheduler::choose_chunk_size;
+use crate::torrent::{is_torrent_link, torrent_display_name, TorrentClient};
 use chrono::{DateTime, Local, Utc};
 use futures_util::StreamExt;
 use gravix_net_bind::{AdapterInfo, BoundConnector, DEFAULT_ADAPTER_ID};
@@ -31,6 +32,15 @@ use url::Url;
 
 const SIDECAR_FLUSH_BYTES: u64 = 256 * 1024;
 const SIDECAR_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const WAKE_TICK: Duration = Duration::from_secs(5);
+type Headers = Vec<(String, String)>;
+
+/// A 5 s timer that wakes 30 s or more late on the wall clock means the computer
+/// was suspended (timers don't run during sleep).
+fn slept_between(last: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(last)
+        .is_ok_and(|gap| gap >= WAKE_TICK + Duration::from_secs(25))
+}
 
 #[derive(Debug, Clone)]
 pub struct SecurityPolicy {
@@ -82,6 +92,9 @@ pub struct DownloadEngine {
     stream_overrides: Arc<Mutex<HashMap<DownloadId, Option<usize>>>>,
     /// Per-download network choice from `AddDownloadRequest::adapters`.
     adapter_selections: Arc<Mutex<HashMap<DownloadId, Vec<String>>>>,
+    /// Headers sent with every request of a download (browser cookies, referrer).
+    // shortcut: kept in memory only, so a logged-in download resumed after an app restart needs the link sent again; persist sealed with the vault key if users hit it.
+    request_headers: Arc<Mutex<HashMap<DownloadId, Headers>>>,
     reports: Arc<Mutex<HashMap<DownloadId, MultiChunkReport>>>,
     default_config: Arc<Mutex<MultiChunkConfig>>,
     connectors: Arc<Mutex<Vec<BoundConnector>>>,
@@ -90,6 +103,7 @@ pub struct DownloadEngine {
     security_policy: Arc<Mutex<SecurityPolicy>>,
     vault_key: Arc<HybridKeyPair>,
     pq_tls_negotiated: Arc<Mutex<HashMap<DownloadId, bool>>>,
+    torrents: TorrentClient,
 }
 
 impl DownloadEngine {
@@ -119,6 +133,7 @@ impl DownloadEngine {
             active: Arc::new(Mutex::new(HashMap::new())),
             stream_overrides: Arc::new(Mutex::new(HashMap::new())),
             adapter_selections: Arc::new(Mutex::new(HashMap::new())),
+            request_headers: Arc::new(Mutex::new(HashMap::new())),
             reports: Arc::new(Mutex::new(HashMap::new())),
             default_config: Arc::new(Mutex::new(config)),
             connectors: Arc::new(Mutex::new(vec![BoundConnector::default_system()])),
@@ -127,6 +142,7 @@ impl DownloadEngine {
             security_policy: Arc::new(Mutex::new(SecurityPolicy::default())),
             vault_key: Arc::new(vault_key),
             pq_tls_negotiated: Arc::new(Mutex::new(HashMap::new())),
+            torrents: TorrentClient::default(),
         }
     }
 
@@ -437,12 +453,24 @@ impl DownloadEngine {
     }
 
     pub async fn add_download(&self, req: AddDownloadRequest) -> EngineResult<DownloadRecord> {
-        let parsed = Url::parse(&req.url).map_err(|e| ProtocolError::InvalidUrl(e.to_string()))?;
-        let initial_name = req
-            .filename
-            .as_deref()
-            .map(sanitize_filename)
-            .unwrap_or_else(|| filename_from_url(&parsed));
+        self.add_download_with_headers(req, Vec::new()).await
+    }
+
+    /// Add a download whose requests carry `headers`, such as the browser's cookies
+    /// for a logged-in link. Cookies are still dropped on cross-origin redirects.
+    pub async fn add_download_with_headers(
+        &self,
+        req: AddDownloadRequest,
+        headers: Vec<(String, String)>,
+    ) -> EngineResult<DownloadRecord> {
+        let initial_name = match req.filename.as_deref() {
+            Some(name) => sanitize_filename(name),
+            // Local .torrent paths aren't URLs, so torrents skip URL parsing here.
+            None if is_torrent_link(&req.url) => sanitize_filename(&torrent_display_name(&req.url)),
+            None => filename_from_url(
+                &Url::parse(&req.url).map_err(|e| ProtocolError::InvalidUrl(e.to_string()))?,
+            ),
+        };
 
         let now = Utc::now();
         let rec = DownloadRecord {
@@ -473,6 +501,12 @@ impl DownloadEngine {
                 .lock()
                 .expect("selections mutex poisoned")
                 .insert(rec.id, adapters);
+        }
+        if !headers.is_empty() {
+            self.request_headers
+                .lock()
+                .expect("headers mutex poisoned")
+                .insert(rec.id, headers);
         }
 
         self.emit(EngineEvent::Added {
@@ -518,6 +552,54 @@ impl DownloadEngine {
             },
         );
         Ok(())
+    }
+
+    /// Watch for the computer waking from sleep and reconnect the downloads that were
+    /// running: their sockets are dead after wake and would otherwise hang or fail.
+    pub fn spawn_wake_watcher(&self) -> JoinHandle<()> {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut last = std::time::SystemTime::now();
+            let mut running: Vec<DownloadId> = Vec::new();
+            loop {
+                tokio::time::sleep(WAKE_TICK).await;
+                let now = std::time::SystemTime::now();
+                if slept_between(last, now) && !running.is_empty() {
+                    engine.reconnect(std::mem::take(&mut running)).await;
+                }
+                last = now;
+                running = engine
+                    .active
+                    .lock()
+                    .expect("active mutex poisoned")
+                    .keys()
+                    .copied()
+                    .collect();
+            }
+        })
+    }
+
+    async fn reconnect(&self, ids: Vec<DownloadId>) {
+        for id in ids {
+            let Ok(rec) = self.get_download(id) else {
+                continue;
+            };
+            match rec.status {
+                DownloadStatus::Downloading => {
+                    let _ = self.pause(id).await;
+                    let _ = self.start_or_resume(id);
+                }
+                DownloadStatus::Failed => {
+                    let _ = self.start_or_resume(id);
+                }
+                _ => continue,
+            }
+            self.log(
+                id,
+                LogLevel::Info,
+                "Reconnected after the computer woke from sleep.",
+            );
+        }
     }
 
     pub async fn pause(&self, id: DownloadId) -> EngineResult<()> {
@@ -568,6 +650,7 @@ impl DownloadEngine {
             self.db.delete_download(id)?;
             self.stream_overrides.lock().unwrap().remove(&id);
             self.adapter_selections.lock().unwrap().remove(&id);
+            self.request_headers.lock().unwrap().remove(&id);
             self.reports.lock().unwrap().remove(&id);
             self.emit(EngineEvent::Removed { id });
             Ok(())
@@ -689,6 +772,67 @@ impl DownloadEngine {
         }
     }
 
+    async fn execute_torrent(
+        &self,
+        mut rec: DownloadRecord,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> EngineResult<DownloadOutcome> {
+        let id = rec.id;
+        if self.security_policy().https_only && rec.url.to_ascii_lowercase().starts_with("http://")
+        {
+            return Err(ProtocolError::InsecureSchemeBlocked(rec.url.clone()).into());
+        }
+        rec.status = DownloadStatus::Downloading;
+        rec.error_message = None;
+        rec.updated_at = Utc::now();
+        self.db.update_download(&rec)?;
+        self.emit(EngineEvent::StateChanged {
+            id,
+            status: DownloadStatus::Downloading,
+            error: None,
+        });
+
+        let mut last_saved = Instant::now();
+        let source = rec.url.clone();
+        let save_dir = rec.save_dir.clone();
+        let finished = self
+            .torrents
+            .run(
+                &source,
+                &save_dir,
+                self.limits.effective_global_cap_bps(),
+                cancel_rx,
+                |p| {
+                    if let Some(name) = p.name.as_deref() {
+                        rec.filename = sanitize_filename(name);
+                    }
+                    rec.downloaded_bytes = p.downloaded;
+                    rec.total_size = p.total;
+                    if last_saved.elapsed() >= Duration::from_secs(2) {
+                        rec.updated_at = Utc::now();
+                        let _ = self.db.update_download(&rec);
+                        last_saved = Instant::now();
+                    }
+                    self.emit(EngineEvent::Progress {
+                        id,
+                        downloaded_bytes: p.downloaded,
+                        total_size: p.total,
+                        speed_bps: p.speed_bps,
+                        adapter_speeds: vec![(DEFAULT_ADAPTER_ID.to_string(), p.speed_bps)],
+                        adapter_errors: Vec::new(),
+                    });
+                },
+            )
+            .await?;
+        rec.updated_at = Utc::now();
+        self.db.update_download(&rec)?;
+        Ok(if finished {
+            DownloadOutcome::Completed
+        } else {
+            DownloadOutcome::Paused
+        })
+    }
+
     async fn execute_download(
         &self,
         id: DownloadId,
@@ -697,13 +841,22 @@ impl DownloadEngine {
     ) -> EngineResult<DownloadOutcome> {
         let mut rec = self.get_download(id)?;
         let connectors = self.connectors_for(id)?;
+        if is_torrent_link(&rec.url) {
+            return self.execute_torrent(rec, cancel_rx).await;
+        }
         let primary_connector = connectors
             .first()
             .cloned()
             .unwrap_or_else(BoundConnector::default_system);
         let sec = self.security_policy();
         let http_cfg = HttpClientConfig {
-            extra_headers: Vec::new(),
+            extra_headers: self
+                .request_headers
+                .lock()
+                .expect("headers mutex poisoned")
+                .get(&id)
+                .cloned()
+                .unwrap_or_default(),
             enable_pq_hybrid_tls: sec.enable_pq_hybrid_tls,
             https_only: sec.https_only,
             block_https_downgrade: sec.block_https_downgrade,
@@ -1263,4 +1416,21 @@ impl DownloadEngine {
 enum DownloadOutcome {
     Completed,
     Paused,
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::slept_between;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn detects_sleep_only_on_a_large_forward_jump() {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(!slept_between(t, t + Duration::from_secs(5)));
+        assert!(!slept_between(t, t + Duration::from_secs(29)));
+        assert!(slept_between(t, t + Duration::from_secs(30)));
+        assert!(slept_between(t, t + Duration::from_secs(3600)));
+        // Clock set backwards is not sleep
+        assert!(!slept_between(t, t - Duration::from_secs(60)));
+    }
 }

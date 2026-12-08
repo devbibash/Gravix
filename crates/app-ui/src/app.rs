@@ -99,6 +99,10 @@ impl GravixApp {
             snapshot: DbSnapshot::default(),
         };
         app.trigger_recheck_connections();
+        {
+            let _rt = app.rt.enter();
+            app.engine.spawn_wake_watcher();
+        }
         app
     }
 
@@ -265,6 +269,7 @@ impl GravixApp {
                     self.state.live_speeds.remove(&id);
                     self.state.adapter_speeds.remove(&id);
                     self.state.finish_run_errors(id);
+                    self.state.checked.remove(&id);
                     if self.state.selected_download == Some(id) {
                         self.state.selected_download = None;
                     }
@@ -359,6 +364,9 @@ impl GravixApp {
             if i.modifiers.matches_exact(Modifiers::COMMAND) && i.key_pressed(Key::N) {
                 self.open_add_dialog();
             }
+            if i.modifiers.matches_exact(Modifiers::COMMAND) && i.key_pressed(Key::A) {
+                self.state.checked = visible_ids.iter().copied().collect();
+            }
             if !visible_ids.is_empty() {
                 if i.key_pressed(Key::ArrowDown) {
                     let next_idx = self
@@ -397,7 +405,7 @@ impl GravixApp {
                     }
                 }
             } else if ctx.input(|i| i.key_pressed(Key::Delete)) {
-                self.state.confirm_remove = Some((sel, false));
+                self.state.confirm_remove = Some((self.state.selected_ids(), false));
             }
         }
     }
@@ -502,31 +510,31 @@ impl GravixApp {
 
             ui.add_space(4.0);
 
-            let sel = self.state.selected_download;
-            ui.add_enabled_ui(sel.is_some(), |ui| {
+            // Resume also retries failed and expired downloads.
+            let sel = self.state.selected_ids();
+            ui.add_enabled_ui(!sel.is_empty(), |ui| {
                 if icon_label_button(ui, IconKind::Play, self.catalog.t("toolbar.resume"), None)
                     .clicked()
                 {
-                    if let Some(id) = sel {
+                    for &id in &sel {
                         let _ = self.engine.start_or_resume(id);
                     }
                 }
                 if icon_label_button(ui, IconKind::Pause, self.catalog.t("toolbar.pause"), None)
                     .clicked()
                 {
-                    if let Some(id) = sel {
-                        let eng = self.engine.clone();
-                        self.rt.spawn(async move {
+                    let eng = self.engine.clone();
+                    let ids = sel.clone();
+                    self.rt.spawn(async move {
+                        for id in ids {
                             let _ = eng.pause(id).await;
-                        });
-                    }
+                        }
+                    });
                 }
                 if icon_label_button(ui, IconKind::Trash, self.catalog.t("toolbar.remove"), None)
                     .clicked()
                 {
-                    if let Some(id) = sel {
-                        self.state.confirm_remove = Some((id, false));
-                    }
+                    self.state.confirm_remove = Some((sel.clone(), false));
                 }
             });
 
@@ -962,7 +970,8 @@ impl GravixApp {
     }
 
     fn render_download_row(&mut self, ui: &mut Ui, d: &DownloadRecord) {
-        let is_selected = self.state.selected_download == Some(d.id);
+        let is_selected =
+            self.state.selected_download == Some(d.id) || self.state.checked.contains(&d.id);
         let is_active = d.status == DownloadStatus::Downloading;
         let speed = self.state.live_speeds.get(&d.id).copied().unwrap_or(0);
         let pct = match d.total_size {
@@ -1222,7 +1231,15 @@ impl GravixApp {
         ui.ctx().data_mut(|m| m.insert_temp(row_id, measured_h));
 
         if resp.clicked() {
-            self.state.selected_download = Some(d.id);
+            if ui.input(|i| i.modifiers.command) {
+                // Ctrl/Cmd+click toggles a row in the bulk selection.
+                if !self.state.checked.remove(&d.id) {
+                    self.state.checked.insert(d.id);
+                }
+            } else {
+                self.state.checked.clear();
+                self.state.selected_download = Some(d.id);
+            }
         }
         if resp.double_clicked() {
             self.state.selected_download = Some(d.id);
@@ -1256,11 +1273,11 @@ impl GravixApp {
         }
         ui.separator();
         if ui.button(self.catalog.t("context.remove")).clicked() {
-            self.state.confirm_remove = Some((d.id, false));
+            self.state.confirm_remove = Some((vec![d.id], false));
             ui.close_menu();
         }
         if ui.button(self.catalog.t("context.remove_files")).clicked() {
-            self.state.confirm_remove = Some((d.id, true));
+            self.state.confirm_remove = Some((vec![d.id], true));
             ui.close_menu();
         }
     }
@@ -1752,13 +1769,19 @@ impl GravixApp {
             }
         }
 
-        if let Some((id, delete_files)) = self.state.confirm_remove {
-            let name = self
+        if let Some((ids, delete_files)) = self.state.confirm_remove.clone() {
+            let names: Vec<String> = self
                 .snapshot
                 .downloads
                 .iter()
-                .find(|d| d.id == id)
-                .map(|d| d.filename.clone());
+                .filter(|d| ids.contains(&d.id))
+                .map(|d| d.filename.clone())
+                .collect();
+            let name = match names.len() {
+                0 => None,
+                1 => Some(format!("\u{201c}{}\u{201d}", names[0])),
+                n => Some(format!("{n} downloads")),
+            };
             match name {
                 // Already gone (removed elsewhere): nothing to confirm.
                 None => self.state.confirm_remove = None,
@@ -1771,7 +1794,7 @@ impl GravixApp {
                         .resizable(false)
                         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
                         .show(ctx, |ui| {
-                            ui.label(format!("Remove \u{201c}{name}\u{201d} from the list?"));
+                            ui.label(format!("Remove {name} from the list?"));
                             if delete_files {
                                 ui.colored_label(
                                     Color32::from_rgb(220, 38, 38),
@@ -1809,7 +1832,9 @@ impl GravixApp {
                         if confirmed {
                             let eng = self.engine.clone();
                             self.rt.spawn(async move {
-                                let _ = eng.remove(id, delete_files).await;
+                                for id in ids {
+                                    let _ = eng.remove(id, delete_files).await;
+                                }
                             });
                         }
                     }
