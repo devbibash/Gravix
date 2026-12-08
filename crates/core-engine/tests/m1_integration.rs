@@ -237,3 +237,61 @@ async fn etag_change_triggers_clean_restart() {
     assert_eq!(done.etag.as_deref(), Some("\"gravix-v2-changed\""));
     assert_eq!(std::fs::read(done.target_path()).unwrap(), server.payload());
 }
+
+#[tokio::test]
+async fn link_that_refuses_head_still_downloads_via_get_probe() {
+    let server = FaultServer::start(FaultServerConfig::default()).await;
+    let dir = tempdir().unwrap();
+    let engine = DownloadEngine::new(Database::open_in_memory().unwrap());
+
+    let rec = engine
+        .add_download(AddDownloadRequest {
+            url: server.url("/head-forbidden"),
+            save_dir: dir.path().to_path_buf(),
+            filename: None,
+            expected_sha256: None,
+            auto_start: true,
+            streams: Some(1),
+            adapters: None,
+        })
+        .await
+        .unwrap();
+
+    let done = engine.wait_for_finish(rec.id).await.unwrap();
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "{:?}",
+        done.error_message
+    );
+    assert_eq!(std::fs::read(done.target_path()).unwrap(), server.payload());
+}
+
+#[tokio::test]
+async fn random_mirror_redirector_serves_every_chunk_from_the_probed_mirror() {
+    let server = FaultServer::start(FaultServerConfig::default()).await;
+    let dir = tempdir().unwrap();
+    let engine = DownloadEngine::new(Database::open_in_memory().unwrap());
+
+    let rec = engine
+        .add_download(AddDownloadRequest {
+            url: server.url("/random-mirror"),
+            save_dir: dir.path().to_path_buf(),
+            filename: None,
+            expected_sha256: None,
+            auto_start: true,
+            streams: Some(4),
+            adapters: None,
+        })
+        .await
+        .unwrap();
+
+    let done = engine.wait_for_finish(rec.id).await.unwrap();
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "{:?}",
+        done.error_message
+    );
+    assert_eq!(std::fs::read(done.target_path()).unwrap(), server.payload());
+}

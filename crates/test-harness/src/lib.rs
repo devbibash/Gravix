@@ -50,6 +50,7 @@ struct SharedState {
     slow_tail_triggered: AtomicBool,
     expire_enabled: AtomicBool,
     etag_swapped: AtomicBool,
+    mirror_hops: AtomicUsize,
     active_get_conns: AtomicUsize,
     request_count: AtomicUsize,
     cap_rejections: AtomicUsize,
@@ -81,6 +82,7 @@ impl FaultServer {
             slow_tail_triggered: AtomicBool::new(false),
             expire_enabled: AtomicBool::new(false),
             etag_swapped: AtomicBool::new(false),
+            mirror_hops: AtomicUsize::new(0),
             active_get_conns: AtomicUsize::new(0),
             request_count: AtomicUsize::new(0),
             cap_rejections: AtomicUsize::new(0),
@@ -178,6 +180,19 @@ async fn handle_request(
     let method = req.method().clone();
 
     match path {
+        // Like download.videolan.org: each request goes to a different mirror. Only the
+        // first answer leads to a mirror that supports ranges.
+        "/random-mirror" => {
+            let first = state.mirror_hops.fetch_add(1, Ordering::SeqCst) == 0;
+            Ok(Response::builder()
+                .status(StatusCode::FOUND)
+                .header(
+                    header::LOCATION,
+                    if first { "/normal" } else { "/no-range" },
+                )
+                .body(full_body(""))
+                .unwrap())
+        }
         "/redirect" => Ok(Response::builder()
             .status(StatusCode::FOUND)
             .header(header::LOCATION, "/redirect2")
@@ -198,6 +213,16 @@ async fn handle_request(
             Ok(serve_range_payload(&req, &state, true, false, None, None))
         }
         "/no-range" => Ok(serve_no_range(&method, &state)),
+        // Like signed S3/CDN links: HEAD is refused, GET works.
+        "/head-forbidden" => {
+            if method == Method::HEAD {
+                return Ok(Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(full_body(""))
+                    .unwrap());
+            }
+            Ok(serve_range_payload(&req, &state, true, false, None, None))
+        }
         "/bad-range" => {
             if method == Method::HEAD {
                 return Ok(serve_range_payload(&req, &state, true, false, None, None));

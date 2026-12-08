@@ -31,11 +31,17 @@ pub struct LinkRequest {
     /// `name=value; name2=value2`, as the browser would send it.
     #[serde(default)]
     pub cookies: Option<String>,
+    /// The browser's own User-Agent; sites often tie login cookies to it.
+    #[serde(default, rename = "userAgent")]
+    pub user_agent: Option<String>,
 }
 
 impl LinkRequest {
     fn headers(&self) -> Vec<(String, String)> {
         let mut h = Vec::new();
+        if let Some(ua) = self.user_agent.as_deref().filter(|u| !u.is_empty()) {
+            h.push(("User-Agent".to_string(), ua.to_string()));
+        }
         if let Some(c) = self.cookies.as_deref().filter(|c| !c.is_empty()) {
             h.push(("Cookie".to_string(), c.to_string()));
         }
@@ -171,11 +177,12 @@ mod tests {
 
     #[test]
     fn accepts_only_extension_json_http_links() {
-        let body = br#"{"url":"https://example.com/a.zip","cookies":"sid=1","referrer":"https://example.com/"}"#;
+        let body = br#"{"url":"https://example.com/a.zip","cookies":"sid=1","referrer":"https://example.com/","userAgent":"UA/1"}"#;
         let ok = parse_add(EXT, JSON, body).unwrap();
         assert_eq!(
             ok.headers(),
             vec![
+                ("User-Agent".into(), "UA/1".into()),
                 ("Cookie".into(), "sid=1".into()),
                 ("Referer".into(), "https://example.com/".into())
             ]

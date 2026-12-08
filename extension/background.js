@@ -32,6 +32,7 @@ async function sendToGravix(url, referrer, filename) {
         referrer: referrer || "",
         filename: filename || "",
         cookies: await cookieHeader(url),
+        userAgent: navigator.userAgent,
       }),
     });
     return res.ok;

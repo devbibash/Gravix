@@ -20,6 +20,8 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 
 const MAX_REDIRECTS: usize = 10;
+// Kept honest on purpose: a faked browser User-Agent gets bot-challenged (SourceForge's
+// Cloudflare returns 403). Links from the extension carry the real browser's instead.
 const USER_AGENT: &str = "GravixDownloader/0.1";
 
 #[derive(Debug, Clone)]
@@ -47,6 +49,9 @@ impl Default for HttpClientConfig {
 pub struct HttpSource {
     url: Url,
     config: HttpClientConfig,
+    /// Where the probe's redirects ended. Chunks go straight there, so a redirector that
+    /// picks a random mirror per request (VideoLAN, SourceForge) serves every chunk from one.
+    resolved: std::sync::Mutex<Option<Url>>,
 }
 
 impl HttpSource {
@@ -61,6 +66,7 @@ impl HttpSource {
         match parsed.scheme() {
             "https" => Ok(Self {
                 url: parsed,
+                resolved: Default::default(),
                 config,
             }),
             "http" => {
@@ -69,6 +75,7 @@ impl HttpSource {
                 } else {
                     Ok(Self {
                         url: parsed,
+                        resolved: Default::default(),
                         config,
                     })
                 }
@@ -85,7 +92,8 @@ impl HttpSource {
         connector: &BoundConnector,
     ) -> ProtocolResult<(Url, hyper::Response<Incoming>, bool)> {
         let mut current_url = target_url.clone();
-        let initial_origin = origin_tuple(target_url);
+        // Cookies and auth go only to the site the user gave, wherever the request starts.
+        let initial_origin = origin_tuple(&self.url);
 
         for _ in 0..=MAX_REDIRECTS {
             let same_origin = origin_tuple(&current_url) == initial_origin;
@@ -178,9 +186,16 @@ impl HttpSource {
             .method(method)
             .uri(path_and_query)
             .header(header::HOST, host_header)
-            .header(header::USER_AGENT, USER_AGENT)
             .header(header::ACCEPT, "*/*")
             .header(header::CONNECTION, "close");
+        if !self
+            .config
+            .extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        {
+            req_builder = req_builder.header(header::USER_AGENT, USER_AGENT);
+        }
 
         for (k, v) in &self.config.extra_headers {
             if k.chars().any(|c| c.is_control()) || v.chars().any(|c| c.is_control()) {
@@ -363,7 +378,11 @@ impl DownloadSource for HttpSource {
 
                         if total_size.is_some() && (accepts_ranges || explicitly_no_ranges) {
                             return Ok(ProbeMetadata {
-                                final_url: final_url.to_string(),
+                                final_url: {
+                                    *self.resolved.lock().expect("resolved mutex poisoned") =
+                                        Some(final_url.clone());
+                                    final_url.to_string()
+                                },
                                 total_size,
                                 accepts_ranges,
                                 etag,
@@ -373,12 +392,9 @@ impl DownloadSource for HttpSource {
                                 tls_pq_hybrid,
                             });
                         }
-                    } else if !matches!(
-                        status,
-                        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
-                    ) {
-                        return Err(map_error_status(status));
                     }
+                    // Any failed HEAD falls through to a GET probe: signed links (S3, CDN
+                    // tokens) and many file hosts refuse HEAD with 403/404 but serve GET.
                 }
                 Err(
                     err @ (ProtocolError::SchemeDowngradeBlocked { .. }
@@ -424,7 +440,11 @@ impl DownloadSource for HttpSource {
             };
 
             Ok(ProbeMetadata {
-                final_url: final_url.to_string(),
+                final_url: {
+                    *self.resolved.lock().expect("resolved mutex poisoned") =
+                        Some(final_url.clone());
+                    final_url.to_string()
+                },
                 total_size,
                 accepts_ranges,
                 etag,
@@ -456,9 +476,27 @@ impl DownloadSource for HttpSource {
                 }
             }
 
-            let (_final_url, resp, _pq) = self
-                .send_request(Method::GET, &self.url, &extra, connector)
-                .await?;
+            let pinned = self
+                .resolved
+                .lock()
+                .expect("resolved mutex poisoned")
+                .clone()
+                .filter(|u| *u != self.url);
+            let pinned_resp = match &pinned {
+                Some(u) => match self.send_request(Method::GET, u, &extra, connector).await {
+                    Ok((_, resp, _)) if resp.status().is_success() => Some(resp),
+                    _ => None, // mirror or signed link expired: start over from the original
+                },
+                None => None,
+            };
+            let resp = match pinned_resp {
+                Some(resp) => resp,
+                None => {
+                    self.send_request(Method::GET, &self.url, &extra, connector)
+                        .await?
+                        .1
+                }
+            };
             let status = resp.status();
 
             if !status.is_success() {
