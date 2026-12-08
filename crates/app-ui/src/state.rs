@@ -184,6 +184,9 @@ pub struct UiState {
     pub queue_shutdown_when_done: bool,
     pub allowance_limit_mib: HashMap<String, u64>,
     pub report_dialog_open: bool,
+    /// Download waiting for the user to confirm its removal, and whether its
+    /// downloaded file should be deleted too.
+    pub confirm_remove: Option<(DownloadId, bool)>,
     pub report_text: String,
     pub slow_mode: bool,
 }
@@ -222,6 +225,7 @@ impl UiState {
             queue_shutdown_when_done: false,
             allowance_limit_mib: HashMap::new(),
             report_dialog_open: false,
+            confirm_remove: None,
             report_text: String::new(),
             slow_mode: false,
         }

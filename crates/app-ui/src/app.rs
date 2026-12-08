@@ -1,6 +1,7 @@
 use crate::fonts::{semibold_font, semibold_text};
 use crate::format::{
-    classify_filename, extract_host, format_bytes, format_eta, format_speed, FileCategory,
+    classify_filename, extract_host, format_bytes, format_eta, format_speed, redact_url,
+    FileCategory,
 };
 use crate::i18n::Catalog;
 use crate::icons::{icon_label_button, paint_icon, IconKind};
@@ -19,14 +20,15 @@ use egui::{
 };
 use gravix_core_engine::{
     AddDownloadRequest, AllowancePeriod, DataAllowanceRecord, DownloadEngine, DownloadId,
-    DownloadRecord, DownloadStatus, EngineEvent, LogLevel, OsShutdownHook, QueueRuleRecord,
-    HOST_REJECTED_NOTE, PQ_SUITE_LABEL,
+    DownloadRecord, DownloadStatus, EngineEvent, LogLevel, NetworkContributionRecord,
+    OsShutdownHook, QueueRuleRecord, HOST_REJECTED_NOTE, PQ_SUITE_LABEL,
 };
 use gravix_net_bind::{
     list_adapters, probe_adapter_health, AdapterEvent, AdapterInfo, AdapterMonitor, BoundConnector,
     ProbeConfig,
 };
 use gravix_storage::SidecarState;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
@@ -45,6 +47,20 @@ pub struct GravixApp {
     catalog: Catalog,
     state: UiState,
     last_spark_tick: Instant,
+    /// Database data shown on screen, so it isn't re-read on every redraw.
+    snapshot: DbSnapshot,
+}
+
+/// What the screen shows from the database. It is re-read when the engine reports
+/// a change (at most 4 times a second) and otherwise every 2 seconds.
+#[derive(Default)]
+struct DbSnapshot {
+    downloads: Vec<DownloadRecord>,
+    contributions: HashMap<DownloadId, Vec<NetworkContributionRecord>>,
+    /// Chunk progress file of the download open in the details window.
+    sidecar: Option<(DownloadId, Option<SidecarState>)>,
+    refreshed_at: Option<Instant>,
+    dirty: bool,
 }
 
 impl GravixApp {
@@ -80,6 +96,7 @@ impl GravixApp {
             catalog,
             state,
             last_spark_tick: Instant::now(),
+            snapshot: DbSnapshot::default(),
         };
         app.trigger_recheck_connections();
         app
@@ -184,7 +201,17 @@ impl GravixApp {
             }
         }
 
-        while let Ok(ev) = self.engine_rx.try_recv() {
+        loop {
+            let ev = match self.engine_rx.try_recv() {
+                Ok(ev) => ev,
+                // Missed some events: the next database read catches up.
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    self.snapshot.dirty = true;
+                    continue;
+                }
+                Err(_) => break,
+            };
+            self.snapshot.dirty = true;
             match ev {
                 EngineEvent::Progress {
                     id,
@@ -265,28 +292,72 @@ impl GravixApp {
         }
     }
 
-    fn handle_keyboard_shortcuts(&mut self, ctx: &Context, visible_ids: &[DownloadId]) {
-        if ctx.wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.state.add_dialog.open = false;
-                self.state.replace_dialog.open = false;
-                self.state.settings_open = false;
-                self.state.security_open = false;
-                self.state.schedule_open = false;
-                self.state.report_dialog_open = false;
+    /// Re-read what the screen shows from the database, but only when something
+    /// changed (at most 4 times a second), every 2 seconds otherwise, or when a
+    /// different download's details window has just been opened.
+    fn refresh_snapshot(&mut self) {
+        let age = self.snapshot.refreshed_at.map(|t| t.elapsed());
+        let due = match age {
+            None => true,
+            Some(age) => {
+                age >= Duration::from_secs(2)
+                    || (self.snapshot.dirty && age >= Duration::from_millis(250))
             }
+        };
+        let details_changed =
+            self.snapshot.sidecar.as_ref().map(|(id, _)| *id) != self.state.progress_window_id;
+        if !due && !details_changed {
+            return;
+        }
+
+        if due {
+            self.snapshot.downloads = self.engine.list_downloads().unwrap_or_default();
+            self.snapshot.contributions = self
+                .snapshot
+                .downloads
+                .iter()
+                .map(|d| {
+                    (
+                        d.id,
+                        self.engine.network_contributions(d.id).unwrap_or_default(),
+                    )
+                })
+                .collect();
+            self.snapshot.refreshed_at = Some(Instant::now());
+            self.snapshot.dirty = false;
+        }
+        self.snapshot.sidecar = self.state.progress_window_id.map(|id| {
+            let sidecar = self
+                .snapshot
+                .downloads
+                .iter()
+                .find(|d| d.id == id)
+                .and_then(|d| SidecarState::load(d.sidecar_path()).ok());
+            (id, sidecar)
+        });
+    }
+
+    fn contributions_for(&self, id: DownloadId) -> &[NetworkContributionRecord] {
+        self.snapshot
+            .contributions
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn handle_keyboard_shortcuts(&mut self, ctx: &Context, visible_ids: &[DownloadId]) {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.close_top_dialog();
+            return;
+        }
+        // Typing in a field, or a removal waiting for confirmation: no shortcuts.
+        if ctx.wants_keyboard_input() || self.state.confirm_remove.is_some() {
             return;
         }
 
         ctx.input(|i| {
             if i.modifiers.matches_exact(Modifiers::COMMAND) && i.key_pressed(Key::N) {
                 self.open_add_dialog();
-            }
-            if i.key_pressed(Key::Escape) {
-                self.state.progress_window_id = None;
-                self.state.settings_open = false;
-                self.state.schedule_open = false;
-                self.state.add_dialog.open = false;
             }
             if !visible_ids.is_empty() {
                 if i.key_pressed(Key::ArrowDown) {
@@ -326,11 +397,31 @@ impl GravixApp {
                     }
                 }
             } else if ctx.input(|i| i.key_pressed(Key::Delete)) {
-                let eng = self.engine.clone();
-                self.rt.spawn(async move {
-                    let _ = eng.remove(sel, false).await;
-                });
+                self.state.confirm_remove = Some((sel, false));
             }
+        }
+    }
+
+    /// Escape closes one window at a time, the one most likely on top first,
+    /// whether or not a text field has focus.
+    fn close_top_dialog(&mut self) {
+        let s = &mut self.state;
+        if s.confirm_remove.is_some() {
+            s.confirm_remove = None;
+        } else if s.report_dialog_open {
+            s.report_dialog_open = false;
+        } else if s.security_open {
+            s.security_open = false;
+        } else if s.replace_dialog.open {
+            s.replace_dialog.open = false;
+        } else if s.add_dialog.open {
+            s.add_dialog.open = false;
+        } else if s.schedule_open {
+            s.schedule_open = false;
+        } else if s.settings_open {
+            s.settings_open = false;
+        } else {
+            s.progress_window_id = None;
         }
     }
 
@@ -434,10 +525,7 @@ impl GravixApp {
                     .clicked()
                 {
                     if let Some(id) = sel {
-                        let eng = self.engine.clone();
-                        self.rt.spawn(async move {
-                            let _ = eng.remove(id, false).await;
-                        });
+                        self.state.confirm_remove = Some((id, false));
                     }
                 }
             });
@@ -883,7 +971,7 @@ impl GravixApp {
             _ => 0.0,
         };
 
-        let contribs = self.engine.network_contributions(d.id).unwrap_or_default();
+        let contribs = self.contributions_for(d.id).to_vec();
         let denom = d.total_size.unwrap_or(d.downloaded_bytes).max(1) as f32;
         let segments: Vec<ProgressSegment> = contribs
             .iter()
@@ -1168,19 +1256,11 @@ impl GravixApp {
         }
         ui.separator();
         if ui.button(self.catalog.t("context.remove")).clicked() {
-            let eng = self.engine.clone();
-            let id = d.id;
-            self.rt.spawn(async move {
-                let _ = eng.remove(id, false).await;
-            });
+            self.state.confirm_remove = Some((d.id, false));
             ui.close_menu();
         }
         if ui.button(self.catalog.t("context.remove_files")).clicked() {
-            let eng = self.engine.clone();
-            let id = d.id;
-            self.rt.spawn(async move {
-                let _ = eng.remove(id, true).await;
-            });
+            self.state.confirm_remove = Some((d.id, true));
             ui.close_menu();
         }
     }
@@ -1265,7 +1345,7 @@ impl GravixApp {
         let Some(id) = self.state.progress_window_id else {
             return;
         };
-        let Ok(d) = self.engine.get_download(id) else {
+        let Some(d) = self.snapshot.downloads.iter().find(|d| d.id == id).cloned() else {
             self.state.progress_window_id = None;
             return;
         };
@@ -1303,7 +1383,7 @@ impl GravixApp {
                             }
                             _ => 0.0,
                         };
-                        let contribs = self.engine.network_contributions(id).unwrap_or_default();
+                        let contribs = self.contributions_for(id).to_vec();
                         let denom = d.total_size.unwrap_or(d.downloaded_bytes).max(1) as f32;
                         let segments: Vec<ProgressSegment> = contribs
                             .iter()
@@ -1331,7 +1411,7 @@ impl GravixApp {
                                 ui.strong(d.status.as_str());
                                 ui.end_row();
                                 ui.label("URL:");
-                                ui.label(&d.url);
+                                ui.label(redact_url(&d.url));
                                 ui.end_row();
                                 ui.label("Save path:");
                                 ui.label(d.target_path().display().to_string());
@@ -1356,7 +1436,7 @@ impl GravixApp {
                             });
                     }
                     ProgressTab::PerNetwork => {
-                        let contribs = self.engine.network_contributions(id).unwrap_or_default();
+                        let contribs = self.contributions_for(id).to_vec();
                         if contribs.is_empty() {
                             ui.label("No per-network statistics recorded yet.");
                         } else {
@@ -1455,7 +1535,11 @@ impl GravixApp {
         if total == 0 {
             return Vec::new();
         }
-        if let Ok(sc) = SidecarState::load(d.sidecar_path()) {
+        let sidecar = match &self.snapshot.sidecar {
+            Some((id, sc)) if *id == d.id => sc.as_ref(),
+            _ => None,
+        };
+        if let Some(sc) = sidecar {
             let chunk_sz = sc.chunk_size.max(1);
             let count = total.div_ceil(chunk_sz) as usize;
             let mut cells = Vec::with_capacity(count);
@@ -1668,6 +1752,71 @@ impl GravixApp {
             }
         }
 
+        if let Some((id, delete_files)) = self.state.confirm_remove {
+            let name = self
+                .snapshot
+                .downloads
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.filename.clone());
+            match name {
+                // Already gone (removed elsewhere): nothing to confirm.
+                None => self.state.confirm_remove = None,
+                Some(name) => {
+                    let mut open = true;
+                    let mut decided: Option<bool> = None;
+                    egui::Window::new("Remove download?")
+                        .open(&mut open)
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                        .show(ctx, |ui| {
+                            ui.label(format!("Remove \u{201c}{name}\u{201d} from the list?"));
+                            if delete_files {
+                                ui.colored_label(
+                                    Color32::from_rgb(220, 38, 38),
+                                    "The downloaded file will be deleted from disk. This can't be undone.",
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("The downloaded file stays on disk.")
+                                        .small()
+                                        .color(LIGHT_MUTED),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                let label = if delete_files {
+                                    "Remove and delete file"
+                                } else {
+                                    "Remove"
+                                };
+                                if ui.button(label).clicked()
+                                    || ui.input(|i| i.key_pressed(Key::Enter))
+                                {
+                                    decided = Some(true);
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    decided = Some(false);
+                                }
+                            });
+                        });
+                    if !open {
+                        decided = Some(false);
+                    }
+                    if let Some(confirmed) = decided {
+                        self.state.confirm_remove = None;
+                        if confirmed {
+                            let eng = self.engine.clone();
+                            self.rt.spawn(async move {
+                                let _ = eng.remove(id, delete_files).await;
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         if self.state.replace_dialog.open {
             let mut open = true;
             egui::Window::new("Replace expired URL")
@@ -1685,6 +1834,7 @@ impl GravixApp {
                                 let new_url = self.state.replace_dialog.new_url.trim().to_string();
                                 match self.engine.replace_url(id, new_url) {
                                     Ok(_) => {
+                                        self.snapshot.dirty = true;
                                         let _ = self.engine.start_or_resume(id);
                                         self.state.replace_dialog.open = false;
                                     }
@@ -2172,7 +2322,8 @@ impl eframe::App for GravixApp {
             .engine
             .tick_queues(chrono::Local::now(), Some(&OsShutdownHook));
 
-        let all_downloads = self.engine.list_downloads().unwrap_or_default();
+        self.refresh_snapshot();
+        let all_downloads = self.snapshot.downloads.clone();
         let mut filtered: Vec<DownloadRecord> = all_downloads
             .iter()
             .filter(|d| self.state.matches_filter(d))

@@ -525,6 +525,11 @@ pub fn network_card(
                     IconKind::Pencil,
                     LIGHT_MUTED,
                 );
+                // Each time the box is opened it starts from the current name, so
+                // text typed and then abandoned isn't shown again.
+                if rename_btn.response.clicked() {
+                    *rename_buf = name.to_string();
+                }
                 rename_btn.response.on_hover_text("Rename network");
             });
         });

@@ -26,13 +26,29 @@ pub fn classify_filename(filename: &str) -> FileCategory {
     }
 }
 
+/// Splits a URL into (text before the host, user info, host and port, rest).
+fn split_authority(url: &str) -> (&str, Option<&str>, &str, &str) {
+    let start = url.find("://").map(|i| i + 3).unwrap_or(0);
+    let rest = &url[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) => (&url[..start], Some(userinfo), host, &rest[end..]),
+        None => (&url[..start], None, authority, &rest[end..]),
+    }
+}
+
+/// Host (and port) of a URL, never including a user name or password.
 pub fn extract_host(url: &str) -> String {
-    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(url)
-        .to_string()
+    split_authority(url).2.to_string()
+}
+
+/// The URL with any user name and password hidden, for showing on screen.
+pub fn redact_url(url: &str) -> String {
+    match split_authority(url) {
+        (scheme, Some(_), host, rest) => format!("{scheme}•••@{host}{rest}"),
+        _ => url.to_string(),
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -98,6 +114,21 @@ pub fn format_eta(downloaded: u64, total: Option<u64>, speed_bps: u64) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hides_user_name_and_password() {
+        let url = "https://user:secret@files.example.org:8443/a.iso?x=1";
+        assert_eq!(extract_host(url), "files.example.org:8443");
+        assert_eq!(
+            redact_url(url),
+            "https://•••@files.example.org:8443/a.iso?x=1"
+        );
+        assert_eq!(
+            redact_url("https://example.org/a@b"),
+            "https://example.org/a@b"
+        );
+        assert_eq!(extract_host("https://example.org/a@b"), "example.org");
+    }
 
     #[test]
     fn formats_bytes_speed_and_eta() {
