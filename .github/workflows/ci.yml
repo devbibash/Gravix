@@ -23,6 +23,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev libatk1.0-dev
 
+      # The multi-network tests bind 127.0.0.2 as a second loopback address.
+      # Linux and Windows route all of 127/8 to loopback; macOS needs the alias.
+      - name: Configure secondary loopback (macOS)
+        if: runner.os == 'macOS'
+        run: sudo ifconfig lo0 alias 127.0.0.2 up
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

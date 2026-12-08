@@ -19,6 +19,36 @@ fn make_payload(size: usize) -> Vec<u8> {
     payload
 }
 
+/// Whether the secondary loopback address is usable on this host.
+///
+/// Linux and Windows route all of `127.0.0.0/8` to the loopback interface, so
+/// `127.0.0.2` works out of the box. Stock macOS does not: the address needs
+/// `sudo ifconfig lo0 alias 127.0.0.2 up` first. The two-network tests bind
+/// that address, so they skip with an explanation where it is missing.
+fn secondary_loopback_ready() -> bool {
+    let listener = match std::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)) {
+        Ok(listener) => listener,
+        Err(_) => return false,
+    };
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has an address");
+    std::net::TcpStream::connect(addr).is_ok()
+}
+
+/// Skips the test when the host has no usable `127.0.0.2` loopback.
+macro_rules! require_secondary_loopback {
+    () => {
+        if !secondary_loopback_ready() {
+            eprintln!(
+                "skipping: 127.0.0.2 is not a loopback address on this host \
+                 (macOS needs: sudo ifconfig lo0 alias 127.0.0.2 up)"
+            );
+            return;
+        }
+    };
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -75,6 +105,7 @@ async fn os_adapter_enumeration_and_egress_health_probe() {
 
 #[tokio::test]
 async fn multi_network_benchmark_proves_speedup_across_two_bound_ips() {
+    require_secondary_loopback!();
     let payload = make_payload(512 * 1024); // 512 KiB
     let cfg = FaultServerConfig {
         payload: payload.clone(),
@@ -130,6 +161,7 @@ async fn multi_network_benchmark_proves_speedup_across_two_bound_ips() {
 
 #[tokio::test]
 async fn progress_events_report_measured_speed_per_network() {
+    require_secondary_loopback!();
     let payload = make_payload(1024 * 1024);
     let cfg = FaultServerConfig {
         payload: payload.clone(),
@@ -307,6 +339,7 @@ fn two_network_engine() -> DownloadEngine {
 
 #[tokio::test]
 async fn download_uses_only_the_networks_chosen_for_it() {
+    require_secondary_loopback!();
     let payload = make_payload(512 * 1024);
     let server = FaultServer::start(FaultServerConfig {
         payload: payload.clone(),
