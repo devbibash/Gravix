@@ -1,0 +1,26 @@
+[package]
+name = "gravix-protocols"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+fips203.workspace = true
+futures-util.workspace = true
+gravix-net-bind = { path = "../net-bind" }
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rand_core.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "gravix-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gravix"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+directories.workspace = true
+gravix-core-engine = { path = "../core-engine" }
+gravix-net-bind = { path = "../net-bind" }
+gravix-storage = { path = "../storage" }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

@@ -1,0 +1,48 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+Cargo.lock.bak
+
+# Gravix runtime state, databases, and sidecars
+*.gxstate
+*.gxstate.tmp
+*.gxenc
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Local cryptographic keys, tokens, and vaults (never commit secrets)
+*.gxkey
+*.vault
+*.pem
+*.key
+api-token.txt
+
+# Benchmark & diagnostic outputs
+*benchmark*.json
+bench-*.json
+diagnostic-report*.txt
+
+# Packaging & release outputs
+/dist/
+*.msi
+*.exe
+*.dmg
+*.pkg
+*.AppImage
+*.deb
+*.rpm
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
