@@ -83,6 +83,10 @@ struct Inner {
     /// Chunks that were recently failed on a specific adapter (to avoid hot-looping).
     next_gen: u64,
     max_tail_race_copies: usize,
+    /// Only race chunks that are clearly behind (see `race_only_stragglers`).
+    stragglers_only: bool,
+    /// Chunks completed since this scheduler was created (not from a resume).
+    completed_this_run: usize,
 }
 
 /// Thread-safe shared chunk scheduler with generation-ID leases, atomic CAS completion,
@@ -137,6 +141,8 @@ impl ChunkScheduler {
                 stale_completions_discarded: 0,
                 next_gen: 1,
                 max_tail_race_copies: 2,
+                stragglers_only: false,
+                completed_this_run: 0,
             })),
             total_size,
             chunk_size,
@@ -145,6 +151,15 @@ impl ChunkScheduler {
 
     pub fn total_size(&self) -> u64 {
         self.total_size
+    }
+
+    /// Tail-race only chunks that are clearly behind: less than half done after
+    /// at least one other chunk has finished.
+    pub fn race_only_stragglers(&self, enabled: bool) {
+        self.inner
+            .lock()
+            .expect("scheduler mutex poisoned")
+            .stragglers_only = enabled;
     }
 
     pub fn chunk_size(&self) -> u64 {
@@ -217,6 +232,14 @@ impl ChunkScheduler {
         }
 
         let max_copies = g.max_tail_race_copies;
+        // With `stragglers_only`, a duplicate is started only once some chunk has
+        // finished in this run and only for a chunk less than half done: copying
+        // every in-flight chunk at the start would just split each network's
+        // bandwidth between two copies of the same bytes.
+        let stragglers_only = g.stragglers_only;
+        if stragglers_only && g.completed_this_run == 0 {
+            return None;
+        }
         let mut best_candidate: Option<(ChunkId, u64, Instant)> = None;
 
         for (cid, entry) in g.chunks.iter().enumerate() {
@@ -230,6 +253,16 @@ impl ChunkScheduler {
                     .map(|l| l.bytes_received.load(Ordering::Relaxed))
                     .max()
                     .unwrap_or(0);
+                if stragglers_only {
+                    let len = entry
+                        .range
+                        .end_inclusive
+                        .map(|e| e - entry.range.start + 1)
+                        .unwrap_or(u64::MAX);
+                    if max_bytes.saturating_mul(2) >= len {
+                        continue;
+                    }
+                }
                 let oldest = leases.iter().map(|l| l.started_at).min().unwrap();
 
                 let is_better = match best_candidate {
@@ -308,6 +341,7 @@ impl ChunkScheduler {
                     adapter_id: adapter_id.to_string(),
                 };
                 g.completed_count += 1;
+                g.completed_this_run += 1;
                 true
             }
             ChunkState::Completed { .. } | ChunkState::Pending => {
@@ -470,6 +504,29 @@ mod tests {
         // Complete chunk 1 -> finished
         assert!(sched.try_complete(l1.chunk_id, l1.generation, "eth"));
         assert!(sched.is_finished());
+    }
+
+    #[test]
+    fn straggler_mode_races_only_chunks_left_behind() {
+        let sc = SidecarState::new(DownloadId::new(), Some(300), None, None, 100);
+        let sched = ChunkScheduler::new(300, 100, &sc);
+        sched.race_only_stragglers(true);
+
+        let a = sched.acquire_lease("wifi", true).unwrap();
+        let b = sched.acquire_lease("eth", true).unwrap();
+        let c = sched.acquire_lease("eth", true).unwrap();
+        // Every chunk is taken and none has finished: no duplicate copies yet.
+        assert!(sched.acquire_lease("wifi", true).is_none());
+
+        // Chunk b finishes; chunk a is 90% done, chunk c only 10%.
+        a.bytes_received.store(90, Ordering::Relaxed);
+        c.bytes_received.store(10, Ordering::Relaxed);
+        assert!(sched.try_complete(b.chunk_id, b.generation, "eth"));
+        let race = sched.acquire_lease("wifi", true).unwrap();
+        assert!(race.is_tail_race);
+        assert_eq!(race.chunk_id, c.chunk_id);
+        // Chunk c already has two copies, and chunk a is nearly done: nothing to race.
+        assert!(sched.acquire_lease("wifi", true).is_none());
     }
 
     #[test]

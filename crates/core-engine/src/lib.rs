@@ -9,7 +9,7 @@ pub mod multi_chunk;
 pub mod queue;
 pub mod scheduler;
 
-pub use adaptive::{AdaptiveConfig, AdaptiveController, ScaleDecision};
+pub use adaptive::{AdaptiveConfig, AdaptiveController, ScaleDecision, MAX_STREAMS_PER_NETWORK};
 pub use benchmark::{
     run_benchmark_suite, BenchmarkMode, BenchmarkNetworkResult, BenchmarkOptions,
     BenchmarkRunResult, BenchmarkSuiteReport, ModeSummary,

@@ -193,8 +193,7 @@ async fn adaptive_controller_respects_server_connection_cap() {
                 min_streams: 1,
                 initial_streams: 6, // deliberately starts above server cap of 2
                 max_streams: 8,
-                fixed_streams: None,
-                min_growth_gain: 0.08,
+                ..Default::default()
             },
             enable_tail_racing: false,
             ..Default::default()

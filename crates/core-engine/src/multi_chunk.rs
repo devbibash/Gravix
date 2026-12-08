@@ -168,6 +168,7 @@ where
         }
         ChunkScheduler::new(ctx.total_size, sc.chunk_size, &sc)
     };
+    scheduler.race_only_stragglers(true);
 
     if scheduler.is_finished() {
         return Ok(MultiChunkReport {
@@ -211,7 +212,10 @@ where
             break;
         }
 
-        // Spawn workers up to each available pool's adaptive target_streams
+        // Spawn workers up to each available pool's adaptive target_streams. New
+        // streams are handed out in turns, one network at a time, so the first
+        // network can't take every piece before the others get any.
+        let mut wanting: Vec<&Arc<AdapterPool>> = Vec::new();
         for pool in &pools {
             if !pool.is_available() {
                 continue;
@@ -224,21 +228,26 @@ where
                 *pool.status_note.lock().unwrap() = Some(ALLOWANCE_REACHED_NOTE.to_string());
                 continue;
             }
-            let target = pool
-                .adaptive
-                .lock()
-                .expect("adaptive mutex poisoned")
-                .target_streams();
-
-            while pool.active_workers.load(Ordering::Relaxed) < target {
+            wanting.push(pool);
+        }
+        while !wanting.is_empty() {
+            wanting.retain(|pool| {
+                let target = pool
+                    .adaptive
+                    .lock()
+                    .expect("adaptive mutex poisoned")
+                    .target_streams();
+                if pool.active_workers.load(Ordering::Relaxed) >= target {
+                    return false;
+                }
                 let Some(lease) = scheduler
                     .acquire_lease(&pool.connector.adapter_id, ctx.config.enable_tail_racing)
                 else {
-                    break;
+                    return false;
                 };
 
                 pool.active_workers.fetch_add(1, Ordering::SeqCst);
-                let pool_c = pool.clone();
+                let pool_c = (*pool).clone();
                 let sched_c = scheduler.clone();
                 let src_c = ctx.source.clone();
                 let vals_c = ctx.validators.clone();
@@ -263,7 +272,8 @@ where
                     )
                     .await;
                 });
-            }
+                true
+            });
         }
 
         if pools.iter().all(|p| !p.is_available())

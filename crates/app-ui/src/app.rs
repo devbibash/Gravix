@@ -21,7 +21,7 @@ use egui::{
 use gravix_core_engine::{
     AddDownloadRequest, AllowancePeriod, DataAllowanceRecord, DownloadEngine, DownloadId,
     DownloadRecord, DownloadStatus, EngineEvent, LogLevel, NetworkContributionRecord,
-    OsShutdownHook, QueueRuleRecord, HOST_REJECTED_NOTE, PQ_SUITE_LABEL,
+    OsShutdownHook, QueueRuleRecord, HOST_REJECTED_NOTE, MAX_STREAMS_PER_NETWORK, PQ_SUITE_LABEL,
 };
 use gravix_net_bind::{
     list_adapters, probe_adapter_health, AdapterEvent, AdapterInfo, AdapterMonitor, BoundConnector,
@@ -1615,7 +1615,7 @@ impl GravixApp {
                                         egui::DragValue::new(
                                             &mut self.state.add_dialog.streams_fixed,
                                         )
-                                        .range(1..=16),
+                                        .range(1..=MAX_STREAMS_PER_NETWORK),
                                     );
                                 }
                             });
@@ -1892,6 +1892,44 @@ impl GravixApp {
                             "Right-to-left (RTL)",
                         );
                     });
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Download speed").strong());
+                    ui.label("Most connections per network");
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = 240.0;
+                        // The theme's inactive fill is transparent, which hides the rail.
+                        let rail = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                        ui.visuals_mut().widgets.inactive.bg_fill = rail;
+                        let mut max = self.engine.max_streams_per_network();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut max, 1..=MAX_STREAMS_PER_NETWORK)
+                                    .trailing_fill(true),
+                            )
+                            .changed()
+                        {
+                            self.engine.set_max_streams_per_network(max);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Each download starts with up to 8 connections per network and \
+                             adds more while that makes it faster. If a server refuses extra \
+                             connections, Gravix uses fewer and tries again every 10 seconds. \
+                             Applies to downloads started or resumed after a change.",
+                        )
+                        .small()
+                        .color(LIGHT_MUTED),
+                    );
+                    let cap_note = match self.engine.global_cap_bps() {
+                        None => "No speed limit is set: downloads run at full speed. You can \
+                                 set one in Schedule."
+                            .to_string(),
+                        Some(bps) => {
+                            format!("Speed limit: {}. Change it in Schedule.", format_speed(bps))
+                        }
+                    };
+                    ui.label(RichText::new(cap_note).small().color(LIGHT_MUTED));
                     ui.add_space(12.0);
                     ui.label(RichText::new("Security").strong());
                     if ui

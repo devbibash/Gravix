@@ -1,3 +1,4 @@
+use crate::adaptive::{AdaptiveConfig, MAX_STREAMS_PER_NETWORK};
 use crate::error::{EngineError, EngineResult};
 use crate::events::{EngineEvent, LogLevel};
 use crate::file_io::{compute_sha256_hex, open_target_file, write_all_at};
@@ -384,6 +385,26 @@ impl DownloadEngine {
 
     pub fn set_default_config(&self, config: MultiChunkConfig) {
         *self.default_config.lock().expect("config mutex poisoned") = config;
+    }
+
+    /// Most connections Gravix may open on each network for one download.
+    pub fn max_streams_per_network(&self) -> usize {
+        self.default_config
+            .lock()
+            .expect("config mutex poisoned")
+            .adaptive
+            .max_streams
+    }
+
+    /// Set the most connections per network (1 to 32). Downloads start with up to
+    /// 8 and add more only while that makes them faster. Applies to downloads
+    /// started or resumed afterwards.
+    pub fn set_max_streams_per_network(&self, max: usize) {
+        let max = max.clamp(1, MAX_STREAMS_PER_NETWORK);
+        let mut cfg = self.default_config.lock().expect("config mutex poisoned");
+        cfg.adaptive.max_streams = max;
+        cfg.adaptive.initial_streams = AdaptiveConfig::default().initial_streams.min(max);
+        cfg.adaptive.min_streams = cfg.adaptive.min_streams.min(max);
     }
 
     pub fn last_report(&self, id: DownloadId) -> Option<MultiChunkReport> {
