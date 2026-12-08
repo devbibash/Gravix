@@ -28,6 +28,7 @@ async fn pq_hybrid_at_rest_download_encrypts_and_decrypts_cleanly() {
             expected_sha256: Some(sha256_hex(server.payload())),
             auto_start: true,
             streams: None,
+            adapters: None,
         })
         .await
         .unwrap();
@@ -74,6 +75,7 @@ async fn https_only_policy_blocks_plain_http_downloads() {
             expected_sha256: None,
             auto_start: true,
             streams: None,
+            adapters: None,
         })
         .await
         .unwrap();

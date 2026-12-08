@@ -51,6 +51,7 @@ async fn multi_chunk_download_and_sha256_verification() {
             expected_sha256: Some(expected_hash),
             auto_start: true,
             streams: None,
+            adapters: None,
         })
         .await
         .unwrap();
@@ -93,6 +94,7 @@ async fn multi_chunk_resumes_skipping_already_completed_chunks() {
             expected_sha256: Some(sha256_hex(&payload)),
             auto_start: false,
             streams: None,
+            adapters: None,
         })
         .await
         .unwrap();
@@ -156,6 +158,7 @@ async fn tail_racing_wins_against_slow_tail_chunk() {
             expected_sha256: Some(sha256_hex(&payload)),
             auto_start: true,
             streams: None,
+            adapters: None,
         })
         .await
         .unwrap();
@@ -206,6 +209,7 @@ async fn adaptive_controller_respects_server_connection_cap() {
             expected_sha256: Some(sha256_hex(&payload)),
             auto_start: true,
             streams: None,
+            adapters: None,
         })
         .await
         .unwrap();

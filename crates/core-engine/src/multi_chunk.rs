@@ -64,6 +64,8 @@ pub enum MultiChunkNotice {
         speed_bps: u64,
         /// Measured speed of each network's pool this session: (adapter_id, bytes/s).
         adapter_speeds: Vec<(String, u64)>,
+        /// Errors each network's pool has hit in this run: (adapter_id, count).
+        adapter_errors: Vec<(String, u64)>,
     },
     AdapterHostRejected {
         adapter_id: String,
@@ -414,11 +416,21 @@ where
                         (p.connector.adapter_id.clone(), (bytes as f64 / elapsed) as u64)
                     })
                     .collect();
+                let adapter_errors = pools
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.connector.adapter_id.clone(),
+                            p.error_count.load(Ordering::Relaxed),
+                        )
+                    })
+                    .collect();
 
                 on_notice(MultiChunkNotice::Progress {
                     downloaded_bytes: live_bytes,
                     speed_bps,
                     adapter_speeds,
+                    adapter_errors,
                 });
             }
         }

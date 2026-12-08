@@ -63,6 +63,7 @@ async fn global_speed_cap_throttles_download_cleanly() {
             expected_sha256: None,
             auto_start: true,
             streams: Some(1),
+            adapters: None,
         })
         .await
         .unwrap();
@@ -127,6 +128,7 @@ async fn adapter_data_allowance_exhaustion_fails_over_to_remaining_network() {
             expected_sha256: None,
             auto_start: true,
             streams: None,
+            adapters: None,
         })
         .await
         .unwrap();
@@ -181,6 +183,7 @@ async fn queue_scheduler_respects_window_concurrency_and_shutdown_hook() {
             expected_sha256: None,
             auto_start: false,
             streams: Some(1),
+            adapters: None,
         })
         .await
         .unwrap();
@@ -193,6 +196,7 @@ async fn queue_scheduler_respects_window_concurrency_and_shutdown_hook() {
             expected_sha256: None,
             auto_start: false,
             streams: Some(1),
+            adapters: None,
         })
         .await
         .unwrap();

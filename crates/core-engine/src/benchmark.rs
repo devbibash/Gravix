@@ -232,6 +232,7 @@ async fn run_single_benchmark(
             expected_sha256: None,
             auto_start: true,
             streams: fixed_streams,
+            adapters: None,
         })
         .await;
 

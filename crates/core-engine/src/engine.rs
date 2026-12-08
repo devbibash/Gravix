@@ -63,6 +63,8 @@ pub struct AddDownloadRequest {
     pub auto_start: bool,
     /// `None` = Auto (adaptive multi-chunk when supported); `Some(1)` = single-stream.
     pub streams: Option<usize>,
+    /// Networks (adapter ids) this download may use. `None` = every enabled network.
+    pub adapters: Option<Vec<String>>,
 }
 
 struct ActiveTask {
@@ -77,6 +79,8 @@ pub struct DownloadEngine {
     events_tx: broadcast::Sender<EngineEvent>,
     active: Arc<Mutex<HashMap<DownloadId, ActiveTask>>>,
     stream_overrides: Arc<Mutex<HashMap<DownloadId, Option<usize>>>>,
+    /// Per-download network choice from `AddDownloadRequest::adapters`.
+    adapter_selections: Arc<Mutex<HashMap<DownloadId, Vec<String>>>>,
     reports: Arc<Mutex<HashMap<DownloadId, MultiChunkReport>>>,
     default_config: Arc<Mutex<MultiChunkConfig>>,
     connectors: Arc<Mutex<Vec<BoundConnector>>>,
@@ -113,6 +117,7 @@ impl DownloadEngine {
             events_tx,
             active: Arc::new(Mutex::new(HashMap::new())),
             stream_overrides: Arc::new(Mutex::new(HashMap::new())),
+            adapter_selections: Arc::new(Mutex::new(HashMap::new())),
             reports: Arc::new(Mutex::new(HashMap::new())),
             default_config: Arc::new(Mutex::new(config)),
             connectors: Arc::new(Mutex::new(vec![BoundConnector::default_system()])),
@@ -296,6 +301,49 @@ impl DownloadEngine {
         *self.connectors.lock().expect("connectors mutex poisoned") = list;
     }
 
+    /// The user switched every network off: new downloads must not start, and
+    /// must not silently fall back to the OS default route either.
+    pub fn disable_all_networks(&self) {
+        self.connectors
+            .lock()
+            .expect("connectors mutex poisoned")
+            .clear();
+    }
+
+    /// Networks a download may use right now: the enabled networks, narrowed to
+    /// the download's own choice when it has one.
+    fn connectors_for(&self, id: DownloadId) -> EngineResult<Vec<BoundConnector>> {
+        let enabled = self
+            .connectors
+            .lock()
+            .expect("connectors mutex poisoned")
+            .clone();
+        if enabled.is_empty() {
+            return Err(EngineError::NoNetworkAvailable(
+                "All networks are switched off. Turn a network on, then resume.".into(),
+            ));
+        }
+        let selection = self
+            .adapter_selections
+            .lock()
+            .expect("selections mutex poisoned")
+            .get(&id)
+            .cloned();
+        let Some(selection) = selection else {
+            return Ok(enabled);
+        };
+        let chosen: Vec<BoundConnector> = enabled
+            .into_iter()
+            .filter(|c| selection.contains(&c.adapter_id))
+            .collect();
+        if chosen.is_empty() {
+            return Err(EngineError::NoNetworkAvailable(
+                "None of the networks chosen for this download is available right now.".into(),
+            ));
+        }
+        Ok(chosen)
+    }
+
     /// Configure the engine from probed OS adapters, automatically excluding
     /// any adapter whose egress health is not schedulable.
     pub fn set_healthy_adapters(&self, adapters: &[AdapterInfo]) {
@@ -399,6 +447,12 @@ impl DownloadEngine {
             .lock()
             .expect("overrides mutex poisoned")
             .insert(rec.id, req.streams);
+        if let Some(adapters) = req.adapters {
+            self.adapter_selections
+                .lock()
+                .expect("selections mutex poisoned")
+                .insert(rec.id, adapters);
+        }
 
         self.emit(EngineEvent::Added {
             id: rec.id,
@@ -492,6 +546,7 @@ impl DownloadEngine {
             }
             self.db.delete_download(id)?;
             self.stream_overrides.lock().unwrap().remove(&id);
+            self.adapter_selections.lock().unwrap().remove(&id);
             self.reports.lock().unwrap().remove(&id);
             self.emit(EngineEvent::Removed { id });
             Ok(())
@@ -620,11 +675,7 @@ impl DownloadEngine {
         ctrl_rx: mpsc::UnboundedReceiver<PoolControlCmd>,
     ) -> EngineResult<DownloadOutcome> {
         let mut rec = self.get_download(id)?;
-        let connectors = self
-            .connectors
-            .lock()
-            .expect("connectors mutex poisoned")
-            .clone();
+        let connectors = self.connectors_for(id)?;
         let primary_connector = connectors
             .first()
             .cloned()
@@ -840,6 +891,7 @@ impl DownloadEngine {
                 downloaded_bytes,
                 speed_bps,
                 adapter_speeds,
+                adapter_errors,
             } => {
                 engine_ref.emit(EngineEvent::Progress {
                     id,
@@ -847,6 +899,7 @@ impl DownloadEngine {
                     total_size: Some(total_size),
                     speed_bps,
                     adapter_speeds,
+                    adapter_errors,
                 });
             }
             MultiChunkNotice::AdapterHostRejected { adapter_id, reason } => {
@@ -880,6 +933,24 @@ impl DownloadEngine {
         .await?;
 
         let final_bytes = sidecar_arc.lock().unwrap().completed_bytes();
+        // Final snapshot so per-network error counts include anything that
+        // happened after the last progress tick.
+        self.emit(EngineEvent::Progress {
+            id,
+            downloaded_bytes: final_bytes,
+            total_size: Some(total_size),
+            speed_bps: report.pools.iter().map(|p| p.avg_speed_bps).sum(),
+            adapter_speeds: report
+                .pools
+                .iter()
+                .map(|p| (p.adapter_id.clone(), p.avg_speed_bps))
+                .collect(),
+            adapter_errors: report
+                .pools
+                .iter()
+                .map(|p| (p.adapter_id.clone(), p.error_count))
+                .collect(),
+        });
         rec.downloaded_bytes = final_bytes;
         rec.updated_at = Utc::now();
         self.db.update_download(&rec)?;
@@ -1024,6 +1095,7 @@ impl DownloadEngine {
                                         DEFAULT_ADAPTER_ID.to_string(),
                                         speed_bps,
                                     )],
+                                    adapter_errors: Vec::new(),
                                 });
 
                                 bytes_since_flush = 0;

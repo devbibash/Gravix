@@ -66,6 +66,8 @@ pub struct AdapterCardState {
     pub peak_speed_bps: u64,
     pub speed_history: VecDeque<u64>,
     pub rtt_ms: Option<u64>,
+    /// Errors from download runs that have finished this session (runs still in
+    /// progress are added on top by `UiState::session_errors_for`).
     pub session_errors: u64,
 }
 
@@ -111,7 +113,10 @@ pub struct AddDialogState {
     pub open: bool,
     pub url: String,
     pub save_folder: String,
-    pub queue_name: String,
+    /// Start right away, or add to the queue and let the Schedule start it.
+    pub start_now: bool,
+    /// An add request is in flight (it runs off the UI thread).
+    pub submitting: bool,
     pub streams_auto: bool,
     pub streams_fixed: usize,
     pub expected_sha256: String,
@@ -125,7 +130,8 @@ impl AddDialogState {
             open: false,
             url: String::new(),
             save_folder: default_dir.to_string_lossy().into_owned(),
-            queue_name: "Default".to_string(),
+            start_now: true,
+            submitting: false,
             streams_auto: true,
             streams_fixed: 4,
             expected_sha256: String::new(),
@@ -155,6 +161,8 @@ pub struct UiState {
     pub live_speeds: HashMap<DownloadId, u64>,
     /// Latest measured speed of each network, per running download.
     pub adapter_speeds: HashMap<DownloadId, HashMap<String, u64>>,
+    /// Errors per network in each download's current run (counts restart each run).
+    pub adapter_run_errors: HashMap<DownloadId, HashMap<String, u64>>,
     pub logs: HashMap<DownloadId, VecDeque<LogItem>>,
     pub add_dialog: AddDialogState,
     pub replace_dialog: ReplaceUrlDialogState,
@@ -193,6 +201,7 @@ impl UiState {
             adapters: Vec::new(),
             live_speeds: HashMap::new(),
             adapter_speeds: HashMap::new(),
+            adapter_run_errors: HashMap::new(),
             logs: HashMap::new(),
             add_dialog: AddDialogState::new(default_dir),
             replace_dialog: ReplaceUrlDialogState::default(),
@@ -277,6 +286,34 @@ impl UiState {
             .values()
             .filter_map(|per_dl| per_dl.get(adapter_id))
             .sum()
+    }
+
+    /// A download's run ended: add its per-network error counts to each card's
+    /// running session total, then forget the run.
+    pub fn finish_run_errors(&mut self, id: DownloadId) {
+        if let Some(per_net) = self.adapter_run_errors.remove(&id) {
+            for (adapter_id, n) in per_net {
+                if let Some(card) = self.adapters.iter_mut().find(|a| a.info.id == adapter_id) {
+                    card.session_errors += n;
+                }
+            }
+        }
+    }
+
+    /// Every error a network has hit this session: finished runs plus the runs
+    /// still in progress.
+    pub fn session_errors_for(&self, adapter_id: &str) -> u64 {
+        let finished = self
+            .adapters
+            .iter()
+            .find(|a| a.info.id == adapter_id)
+            .map_or(0, |a| a.session_errors);
+        let running: u64 = self
+            .adapter_run_errors
+            .values()
+            .filter_map(|m| m.get(adapter_id))
+            .sum();
+        finished + running
     }
 
     pub fn remove_adapter(&mut self, id: &str) {

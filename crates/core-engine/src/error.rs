@@ -22,6 +22,11 @@ pub enum EngineError {
     #[error("checksum mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
 
+    /// No network may be used: all are switched off, or none of the networks
+    /// chosen for this download is available.
+    #[error("{0}")]
+    NoNetworkAvailable(String),
+
     #[error("stream ended prematurely: received {received} of {expected} bytes")]
     PrematureEof { received: u64, expected: u64 },
 }

@@ -39,6 +39,9 @@ pub struct GravixApp {
     adapter_rx: broadcast::Receiver<AdapterEvent>,
     recheck_tx: mpsc::UnboundedSender<(AdapterInfo, Option<u64>)>,
     recheck_rx: mpsc::UnboundedReceiver<(AdapterInfo, Option<u64>)>,
+    /// Results of "Add link" submissions, which run off the UI thread.
+    add_result_tx: mpsc::UnboundedSender<Result<(), String>>,
+    add_result_rx: mpsc::UnboundedReceiver<Result<(), String>>,
     catalog: Catalog,
     state: UiState,
     last_spark_tick: Instant,
@@ -54,6 +57,7 @@ impl GravixApp {
         let engine_rx = engine.subscribe();
         let adapter_rx = monitor.subscribe();
         let (recheck_tx, recheck_rx) = mpsc::unbounded_channel();
+        let (add_result_tx, add_result_rx) = mpsc::unbounded_channel();
         let catalog = Catalog::default_en();
         let mut state = UiState::new(default_dir);
         if catalog.is_rtl() {
@@ -71,6 +75,8 @@ impl GravixApp {
             adapter_rx,
             recheck_tx,
             recheck_rx,
+            add_result_tx,
+            add_result_rx,
             catalog,
             state,
             last_spark_tick: Instant::now(),
@@ -97,17 +103,61 @@ impl GravixApp {
     }
 
     fn sync_engine_connectors(&self) {
-        let connectors: Vec<BoundConnector> = self
+        let usable: Vec<_> = self
             .state
             .adapters
             .iter()
-            .filter(|a| a.enabled && a.info.health.is_schedulable())
+            .filter(|a| a.info.health.is_schedulable())
+            .collect();
+        let selected: Vec<BoundConnector> = usable
+            .iter()
+            .filter(|a| a.enabled)
             .map(|a| BoundConnector::for_adapter(&a.info))
             .collect();
-        self.engine.set_connectors(connectors);
+
+        if usable.is_empty() {
+            // No usable network detected at all: let the OS pick its default route.
+            self.engine.set_connectors(Vec::new());
+        } else if selected.is_empty() {
+            // The user switched every usable network off: nothing may download.
+            self.engine.disable_all_networks();
+        } else {
+            self.engine.set_connectors(selected);
+        }
+    }
+
+    /// True when usable networks exist but the user has switched all of them off.
+    fn all_networks_switched_off(&self) -> bool {
+        let usable = self
+            .state
+            .adapters
+            .iter()
+            .filter(|a| a.info.health.is_schedulable());
+        let mut any = false;
+        for a in usable {
+            any = true;
+            if a.enabled {
+                return false;
+            }
+        }
+        any
     }
 
     fn drain_events(&mut self) {
+        while let Ok(result) = self.add_result_rx.try_recv() {
+            let dlg = &mut self.state.add_dialog;
+            dlg.submitting = false;
+            match result {
+                Ok(()) => {
+                    dlg.url.clear();
+                    dlg.expected_sha256.clear();
+                    dlg.error = None;
+                    dlg.open = false;
+                }
+                Err(e) => dlg.error = Some(e),
+            }
+        }
+
         while let Ok((info, rtt_ms)) = self.recheck_rx.try_recv() {
             let id = info.id.clone();
             self.state.upsert_adapter(info);
@@ -140,17 +190,22 @@ impl GravixApp {
                     id,
                     speed_bps,
                     adapter_speeds,
+                    adapter_errors,
                     ..
                 } => {
                     self.state.live_speeds.insert(id, speed_bps);
                     self.state
                         .adapter_speeds
                         .insert(id, adapter_speeds.into_iter().collect());
+                    self.state
+                        .adapter_run_errors
+                        .insert(id, adapter_errors.into_iter().collect());
                 }
                 EngineEvent::StateChanged { id, status, error } => {
                     if !matches!(status, DownloadStatus::Downloading) {
                         self.state.live_speeds.insert(id, 0);
                         self.state.adapter_speeds.remove(&id);
+                        self.state.finish_run_errors(id);
                     }
                     if let Some(err) = error {
                         self.state.push_log(id, LogLevel::Error, err);
@@ -164,14 +219,8 @@ impl GravixApp {
                     adapter_id,
                     reason,
                 } => {
-                    if let Some(card) = self
-                        .state
-                        .adapters
-                        .iter_mut()
-                        .find(|a| a.info.id == adapter_id)
-                    {
-                        card.session_errors += 1;
-                    }
+                    // The rejection is already in the engine's per-network error
+                    // count (reported with progress), so it isn't added again here.
                     self.state.push_log(
                         id,
                         LogLevel::Warn,
@@ -188,6 +237,7 @@ impl GravixApp {
                 EngineEvent::Removed { id } => {
                     self.state.live_speeds.remove(&id);
                     self.state.adapter_speeds.remove(&id);
+                    self.state.finish_run_errors(id);
                     if self.state.selected_download == Some(id) {
                         self.state.selected_download = None;
                     }
@@ -287,13 +337,18 @@ impl GravixApp {
     fn open_add_dialog(&mut self) {
         self.state.add_dialog.open = true;
         self.state.add_dialog.error = None;
-        for a in &self.state.adapters {
-            self.state
-                .add_dialog
-                .selected_adapters
-                .entry(a.info.id.clone())
-                .or_insert(a.enabled && a.info.health.is_schedulable());
-        }
+        // Start from the networks that are switched on right now.
+        self.state.add_dialog.selected_adapters = self
+            .state
+            .adapters
+            .iter()
+            .map(|a| {
+                (
+                    a.info.id.clone(),
+                    a.enabled && a.info.health.is_schedulable(),
+                )
+            })
+            .collect();
     }
 
     /// Open Schedule with the settings currently in effect, so Apply never
@@ -637,6 +692,23 @@ impl GravixApp {
             });
         });
 
+        if self.all_networks_switched_off() {
+            ui.add_space(6.0);
+            egui::Frame::NONE
+                .fill(WARN_BG)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "All networks are switched off, so downloads won't start. Turn one on to continue.",
+                        )
+                        .small()
+                        .color(WARN_TEXT),
+                    );
+                });
+        }
+
         ui.add_space(10.0);
 
         let visible = self.state.displayable_adapter_indices();
@@ -670,6 +742,9 @@ impl GravixApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for &idx in &visible {
+                        let errors = self
+                            .state
+                            .session_errors_for(&self.state.adapters[idx].info.id);
                         let card = &mut self.state.adapters[idx];
                         let hist: Vec<u64> = card.speed_history.iter().copied().collect();
                         let act = network_card(
@@ -684,7 +759,7 @@ impl GravixApp {
                             card.peak_speed_bps,
                             &hist,
                             card.rtt_ms,
-                            card.session_errors,
+                            errors,
                             card.enabled,
                             &mut card.rename_buf,
                         );
@@ -1405,6 +1480,11 @@ impl GravixApp {
 
     fn render_dialogs(&mut self, ctx: &Context) {
         if self.state.add_dialog.open {
+            let has_queue_rule = self
+                .engine
+                .list_queue_rules()
+                .map(|rules| rules.iter().any(|r| r.enabled))
+                .unwrap_or(false);
             let mut open = true;
             egui::Window::new(self.catalog.t("dialog.add.title"))
                 .open(&mut open)
@@ -1423,8 +1503,21 @@ impl GravixApp {
                             ui.text_edit_singleline(&mut self.state.add_dialog.save_folder);
                             ui.end_row();
 
+                            // There is one download queue (driven by Schedule), so this
+                            // chooses between starting now and waiting in that queue.
                             ui.label(self.catalog.t("dialog.add.queue"));
-                            ui.text_edit_singleline(&mut self.state.add_dialog.queue_name);
+                            ui.horizontal(|ui| {
+                                ui.radio_value(
+                                    &mut self.state.add_dialog.start_now,
+                                    true,
+                                    "Start now",
+                                );
+                                ui.radio_value(
+                                    &mut self.state.add_dialog.start_now,
+                                    false,
+                                    "Add to queue",
+                                );
+                            });
                             ui.end_row();
 
                             ui.label(self.catalog.t("dialog.add.streams"));
@@ -1449,19 +1542,52 @@ impl GravixApp {
                             ui.end_row();
                         });
 
+                    if !self.state.add_dialog.start_now && !has_queue_rule {
+                        ui.label(
+                            RichText::new(
+                                "No queue schedule is set, so this download waits until you press Resume or set one in Schedule.",
+                            )
+                            .small()
+                            .color(LIGHT_MUTED),
+                        );
+                    }
+
+                    // Networks: only usable ones can be chosen; the choice is sent with
+                    // the download so it only ever uses these networks.
+                    let usable_ids: Vec<String> = self
+                        .state
+                        .adapters
+                        .iter()
+                        .filter(|a| a.info.health.is_schedulable())
+                        .map(|a| a.info.id.clone())
+                        .collect();
                     ui.add_space(6.0);
                     ui.label(RichText::new(self.catalog.t("dialog.add.networks")).strong());
-                    for a in &self.state.adapters {
+                    if usable_ids.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No usable network detected; Windows will choose the connection.",
+                            )
+                            .small()
+                            .color(LIGHT_MUTED),
+                        );
+                    }
+                    for idx in self.state.displayable_adapter_indices() {
+                        let a = &self.state.adapters[idx];
+                        let usable = a.info.health.is_schedulable();
+                        let label = format!("{} ({})", a.custom_name, a.info.health.label());
+                        let default_on = a.enabled && usable;
                         let entry = self
                             .state
                             .add_dialog
                             .selected_adapters
                             .entry(a.info.id.clone())
-                            .or_insert(a.enabled);
-                        ui.checkbox(
-                            entry,
-                            format!("{} ({})", a.custom_name, a.info.health.label()),
-                        );
+                            .or_insert(default_on);
+                        if !usable {
+                            *entry = false;
+                        }
+                        ui.add_enabled(usable, egui::Checkbox::new(entry, label))
+                            .on_disabled_hover_text("This network can't be used right now.");
                     }
 
                     if let Some(err) = &self.state.add_dialog.error {
@@ -1470,42 +1596,66 @@ impl GravixApp {
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
+                        let submitting = self.state.add_dialog.submitting;
+                        let start_label = if submitting {
+                            "Adding…"
+                        } else if self.state.add_dialog.start_now {
+                            self.catalog.t("dialog.add.start")
+                        } else {
+                            "Add to queue"
+                        };
                         let start_btn = egui::Button::new(
-                            RichText::new(self.catalog.t("dialog.add.start"))
-                                .color(Color32::WHITE)
-                                .strong(),
+                            RichText::new(start_label).color(Color32::WHITE).strong(),
                         )
                         .fill(ACCENT_PRIMARY)
                         .stroke(Stroke::NONE);
-                        if ui.add(start_btn).clicked() {
-                            let url = self.state.add_dialog.url.trim().to_string();
-                            let dir = PathBuf::from(self.state.add_dialog.save_folder.trim());
-                            let streams = if self.state.add_dialog.streams_auto {
-                                None
+                        if ui.add_enabled(!submitting, start_btn).clicked() {
+                            let dlg = &self.state.add_dialog;
+                            let chosen: Vec<String> = usable_ids
+                                .iter()
+                                .filter(|id| dlg.selected_adapters.get(*id).copied().unwrap_or(false))
+                                .cloned()
+                                .collect();
+                            if !usable_ids.is_empty() && chosen.is_empty() {
+                                self.state.add_dialog.error =
+                                    Some("Choose at least one network.".to_string());
                             } else {
-                                Some(self.state.add_dialog.streams_fixed.max(1))
-                            };
-                            let sha = self.state.add_dialog.expected_sha256.trim().to_string();
-                            let expected_sha256 = if sha.is_empty() { None } else { Some(sha) };
-
-                            let eng = self.engine.clone();
-                            let res = self.rt.block_on(eng.add_download(AddDownloadRequest {
-                                url,
-                                save_dir: dir,
-                                filename: None,
-                                expected_sha256,
-                                auto_start: true,
-                                streams,
-                            }));
-                            match res {
-                                Ok(_) => {
-                                    self.state.add_dialog.url.clear();
-                                    self.state.add_dialog.expected_sha256.clear();
-                                    self.state.add_dialog.open = false;
-                                }
-                                Err(e) => {
-                                    self.state.add_dialog.error = Some(e.to_string());
-                                }
+                                let req = AddDownloadRequest {
+                                    url: dlg.url.trim().to_string(),
+                                    save_dir: PathBuf::from(dlg.save_folder.trim()),
+                                    filename: None,
+                                    expected_sha256: Some(dlg.expected_sha256.trim().to_string())
+                                        .filter(|s| !s.is_empty()),
+                                    auto_start: dlg.start_now,
+                                    streams: if dlg.streams_auto {
+                                        None
+                                    } else {
+                                        Some(dlg.streams_fixed.max(1))
+                                    },
+                                    // No usable network detected: no restriction, the OS
+                                    // default route is used.
+                                    adapters: if usable_ids.is_empty() {
+                                        None
+                                    } else {
+                                        Some(chosen)
+                                    },
+                                };
+                                // Run off the UI thread; the result comes back through
+                                // `add_result_rx` and is handled in `drain_events`.
+                                self.state.add_dialog.submitting = true;
+                                self.state.add_dialog.error = None;
+                                let eng = self.engine.clone();
+                                let tx = self.add_result_tx.clone();
+                                let repaint = ctx.clone();
+                                self.rt.spawn(async move {
+                                    let res = eng
+                                        .add_download(req)
+                                        .await
+                                        .map(|_| ())
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(res);
+                                    repaint.request_repaint();
+                                });
                             }
                         }
                         if ui.button(self.catalog.t("dialog.add.cancel")).clicked() {

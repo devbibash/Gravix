@@ -172,6 +172,7 @@ async fn main() -> Result<()> {
                     expected_sha256: sha256,
                     auto_start: !no_start,
                     streams,
+                    adapters: None,
                 })
                 .await?;
 

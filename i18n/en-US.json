@@ -46,7 +46,7 @@
     "dialog.add.title": "Add download",
     "dialog.add.url": "Download URL",
     "dialog.add.save_folder": "Save folder",
-    "dialog.add.queue": "Queue",
+    "dialog.add.queue": "When",
     "dialog.add.streams": "Streams",
     "dialog.add.streams_auto": "Auto",
     "dialog.add.sha256": "Expected SHA-256 (optional)",

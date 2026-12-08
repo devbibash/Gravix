@@ -25,6 +25,7 @@ async fn normal_download_and_sha256_verification() {
             expected_sha256: Some(expected_hash.clone()),
             auto_start: true,
             streams: Some(1),
+            adapters: None,
         })
         .await
         .unwrap();
@@ -65,6 +66,7 @@ async fn no_range_server_downloads_cleanly_in_single_stream() {
             expected_sha256: None,
             auto_start: true,
             streams: Some(1),
+            adapters: None,
         })
         .await
         .unwrap();
@@ -90,6 +92,7 @@ async fn redirect_chain_resolves_and_downloads() {
             expected_sha256: None,
             auto_start: true,
             streams: Some(1),
+            adapters: None,
         })
         .await
         .unwrap();
@@ -115,6 +118,7 @@ async fn mid_stream_drop_resumes_from_sidecar_without_restarting() {
             expected_sha256: None,
             auto_start: true,
             streams: Some(1),
+            adapters: None,
         })
         .await
         .unwrap();
@@ -149,6 +153,7 @@ async fn content_range_mismatch_aborts_cleanly() {
             expected_sha256: None,
             auto_start: true,
             streams: Some(1),
+            adapters: None,
         })
         .await
         .unwrap();
@@ -178,6 +183,7 @@ async fn expired_link_replace_url_preserves_progress_and_finishes() {
             expected_sha256: None,
             auto_start: true,
             streams: Some(1),
+            adapters: None,
         })
         .await
         .unwrap();
@@ -216,6 +222,7 @@ async fn etag_change_triggers_clean_restart() {
             expected_sha256: None,
             auto_start: true,
             streams: Some(1),
+            adapters: None,
         })
         .await
         .unwrap();

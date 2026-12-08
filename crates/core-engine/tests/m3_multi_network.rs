@@ -167,6 +167,7 @@ async fn progress_events_report_measured_speed_per_network() {
             expected_sha256: Some(sha256_hex(&payload)),
             auto_start: true,
             streams: None,
+            adapters: None,
         })
         .await
         .unwrap();
@@ -244,6 +245,7 @@ async fn per_ip_host_rejection_marks_adapter_and_finishes_on_remaining() {
             expected_sha256: Some(sha256_hex(&payload)),
             auto_start: true,
             streams: None,
+            adapters: None,
         })
         .await
         .unwrap();
@@ -262,16 +264,149 @@ async fn per_ip_host_rejection_marks_adapter_and_finishes_on_remaining() {
     );
 
     // Verify AdapterHostRejected event was emitted
+    // ...and the rejection shows up in the per-network error counts that progress
+    // events carry (what the network cards display).
     let mut saw_rejected_event = false;
+    let mut max_reported_errors = 0u64;
     while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, EngineEvent::AdapterHostRejected { .. }) {
-            saw_rejected_event = true;
+        match ev {
+            EngineEvent::AdapterHostRejected { .. } => saw_rejected_event = true,
+            EngineEvent::Progress { adapter_errors, .. } => {
+                for (_, n) in adapter_errors {
+                    max_reported_errors = max_reported_errors.max(n);
+                }
+            }
+            _ => {}
         }
     }
     assert!(
         saw_rejected_event,
         "expected EngineEvent::AdapterHostRejected"
     );
+    assert!(
+        max_reported_errors >= 1,
+        "expected the rejected network's errors in progress events"
+    );
+}
+
+fn two_network_engine() -> DownloadEngine {
+    let engine = DownloadEngine::with_config(
+        Database::open_in_memory().unwrap(),
+        MultiChunkConfig {
+            chunk_size_override: Some(64 * 1024),
+            enable_tail_racing: false,
+            ..Default::default()
+        },
+    );
+    engine.set_connectors(vec![
+        BoundConnector::for_local_ip("net-a", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+        BoundConnector::for_local_ip("net-b", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))),
+    ]);
+    engine
+}
+
+#[tokio::test]
+async fn download_uses_only_the_networks_chosen_for_it() {
+    let payload = make_payload(512 * 1024);
+    let server = FaultServer::start(FaultServerConfig {
+        payload: payload.clone(),
+        max_concurrent_conns: 16,
+        ..Default::default()
+    })
+    .await;
+    let dir = tempdir().unwrap();
+    let engine = two_network_engine();
+
+    let rec = engine
+        .add_download(AddDownloadRequest {
+            url: server.url("/normal"),
+            save_dir: dir.path().to_path_buf(),
+            filename: None,
+            expected_sha256: Some(sha256_hex(&payload)),
+            auto_start: true,
+            streams: None,
+            adapters: Some(vec!["net-b".to_string()]),
+        })
+        .await
+        .unwrap();
+
+    let done = engine.wait_for_finish(rec.id).await.unwrap();
+    assert_eq!(done.status, DownloadStatus::Completed);
+    let stats = engine.network_contributions(rec.id).unwrap();
+    assert!(
+        stats
+            .iter()
+            .all(|s| s.adapter_id == "net-b" || s.bytes_downloaded == 0),
+        "only net-b may carry bytes, got: {stats:?}"
+    );
+    assert!(stats
+        .iter()
+        .any(|s| s.adapter_id == "net-b" && s.bytes_downloaded > 0));
+}
+
+#[tokio::test]
+async fn download_fails_clearly_when_its_chosen_network_is_unavailable() {
+    let server = FaultServer::start(FaultServerConfig::default()).await;
+    let dir = tempdir().unwrap();
+    let engine = two_network_engine();
+
+    let rec = engine
+        .add_download(AddDownloadRequest {
+            url: server.url("/normal"),
+            save_dir: dir.path().to_path_buf(),
+            filename: None,
+            expected_sha256: None,
+            auto_start: true,
+            streams: None,
+            adapters: Some(vec!["net-gone".to_string()]),
+        })
+        .await
+        .unwrap();
+
+    let done = engine.wait_for_finish(rec.id).await.unwrap();
+    assert_eq!(done.status, DownloadStatus::Failed);
+    assert!(done
+        .error_message
+        .unwrap_or_default()
+        .contains("None of the networks chosen"));
+}
+
+#[tokio::test]
+async fn no_download_starts_when_every_network_is_switched_off() {
+    let server = FaultServer::start(FaultServerConfig::default()).await;
+    let dir = tempdir().unwrap();
+    let engine = two_network_engine();
+    engine.disable_all_networks();
+
+    let rec = engine
+        .add_download(AddDownloadRequest {
+            url: server.url("/normal"),
+            save_dir: dir.path().to_path_buf(),
+            filename: None,
+            expected_sha256: None,
+            auto_start: true,
+            streams: None,
+            adapters: None,
+        })
+        .await
+        .unwrap();
+
+    let done = engine.wait_for_finish(rec.id).await.unwrap();
+    assert_eq!(done.status, DownloadStatus::Failed);
+    assert_eq!(done.downloaded_bytes, 0);
+    assert!(done
+        .error_message
+        .unwrap_or_default()
+        .contains("All networks are switched off"));
+
+    // Switching a network back on lets it run (no fallback was needed).
+    engine.set_connectors(vec![BoundConnector::for_local_ip(
+        "net-a",
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+    )]);
+    engine.start_or_resume(rec.id).unwrap();
+    let done = engine.wait_for_finish(rec.id).await.unwrap();
+    assert_eq!(done.status, DownloadStatus::Completed);
 }
 
 #[tokio::test]
@@ -312,6 +447,7 @@ async fn mid_download_disable_adapter_reassigns_chunks_without_restarting() {
             expected_sha256: Some(sha256_hex(&payload)),
             auto_start: true,
             streams: None,
+            adapters: None,
         })
         .await
         .unwrap();

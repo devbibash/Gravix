@@ -29,6 +29,10 @@ pub enum EngineEvent {
         /// downloads report the OS default route as `DEFAULT_ADAPTER_ID`.
         #[serde(default)]
         adapter_speeds: Vec<(String, u64)>,
+        /// Errors per network in the current run of this download, as
+        /// (adapter_id, count). Counts only grow while the download runs.
+        #[serde(default)]
+        adapter_errors: Vec<(String, u64)>,
     },
     AdapterHostRejected {
         id: DownloadId,

@@ -61,7 +61,7 @@ pub fn pill_toggle(ui: &mut Ui, on: &mut bool, accessible_label: &str) -> Respon
     response.widget_info(|| {
         WidgetInfo::selected(
             WidgetType::Checkbox,
-            true,
+            ui.is_enabled(),
             *on,
             accessible_label.to_string(),
         )
@@ -69,11 +69,15 @@ pub fn pill_toggle(ui: &mut Ui, on: &mut bool, accessible_label: &str) -> Respon
 
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
-        let bg = if *on {
+        let mut bg = if *on {
             ACCENT_PRIMARY
         } else {
             Color32::from_rgb(203, 213, 225)
         };
+        if !ui.is_enabled() {
+            // Locked toggle: faded so it doesn't look clickable.
+            bg = bg.gamma_multiply(0.45);
+        }
         let radius = rect.height() * 0.5;
         ui.painter()
             .rect_filled(rect, CornerRadius::same(radius as u8), bg);
@@ -368,10 +372,20 @@ pub fn network_card(
         });
 
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            let mut is_on = enabled;
-            if pill_toggle(ui, &mut is_on, &format!("Toggle network {name}")).changed() {
-                action.toggled = Some(is_on);
-            }
+            // A network that can't carry downloads (Restricted / Disconnected / no
+            // internet) can't be switched on: the switch is locked and says why.
+            let usable = health.is_schedulable();
+            let mut is_on = enabled && usable;
+            ui.add_enabled_ui(usable, |ui| {
+                let resp = pill_toggle(ui, &mut is_on, &format!("Toggle network {name}"));
+                if resp.changed() {
+                    action.toggled = Some(is_on);
+                }
+                resp.on_disabled_hover_text(format!(
+                    "Can't be switched on while this network is {}.",
+                    health.label().to_lowercase()
+                ));
+            });
         });
     });
 
