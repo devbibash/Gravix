@@ -40,9 +40,9 @@ pub enum SortOrder {
 impl SortOrder {
     pub fn label(self) -> &'static str {
         match self {
-            Self::DateAdded => "Sort by date added",
-            Self::Name => "Sort by name",
-            Self::Progress => "Sort by progress",
+            Self::DateAdded => "Date added",
+            Self::Name => "Name",
+            Self::Progress => "Progress",
         }
     }
 
@@ -191,6 +191,10 @@ pub struct UiState {
     pub confirm_remove: Option<(Vec<DownloadId>, bool)>,
     pub report_text: String,
     pub slow_mode: bool,
+    /// Text in the toolbar search box; filters the list by file name or host.
+    pub search: String,
+    /// Chunk cell picked in each download card (shown in its header).
+    pub selected_chunk: HashMap<DownloadId, usize>,
 }
 
 impl UiState {
@@ -231,6 +235,8 @@ impl UiState {
             confirm_remove: None,
             report_text: String::new(),
             slow_mode: false,
+            search: String::new(),
+            selected_chunk: HashMap::new(),
         }
     }
 
@@ -256,7 +262,12 @@ impl UiState {
                 existing.enabled = false;
             }
         } else {
-            let idx = self.adapters.len();
+            // Hidden adapters don't use up colors, so the first shown network is crimson.
+            let idx = self
+                .adapters
+                .iter()
+                .filter(|a| is_displayable(&a.info))
+                .count();
             self.adapters.push(AdapterCardState::from_info(info, idx));
         }
     }
@@ -277,13 +288,7 @@ impl UiState {
             .adapters
             .iter()
             .enumerate()
-            .filter(|(_, a)| {
-                let info = &a.info;
-                !info.is_loopback
-                    && info.kind != AdapterKind::Loopback
-                    && info.health != AdapterHealth::Disconnected
-                    && (info.kind != AdapterKind::Virtual || info.health.is_schedulable())
-            })
+            .filter(|(_, a)| is_displayable(&a.info))
             .map(|(i, _)| i)
             .collect();
         let rank = |h: AdapterHealth| match h {
@@ -367,6 +372,13 @@ impl UiState {
     }
 
     pub fn matches_filter(&self, d: &DownloadRecord) -> bool {
+        let q = self.search.trim().to_lowercase();
+        if !q.is_empty()
+            && !d.filename.to_lowercase().contains(&q)
+            && !d.url.to_lowercase().contains(&q)
+        {
+            return false;
+        }
         match self.filter {
             SidebarFilter::Status(StatusFilter::All) => true,
             SidebarFilter::Status(StatusFilter::Active) => matches!(
@@ -433,4 +445,12 @@ impl UiState {
         }
         out
     }
+}
+
+/// Whether a network gets a card (real, connected, and not an idle virtual adapter).
+fn is_displayable(info: &AdapterInfo) -> bool {
+    !info.is_loopback
+        && info.kind != AdapterKind::Loopback
+        && info.health != AdapterHealth::Disconnected
+        && (info.kind != AdapterKind::Virtual || info.health.is_schedulable())
 }

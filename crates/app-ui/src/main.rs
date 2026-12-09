@@ -63,6 +63,14 @@ fn main() -> eframe::Result<()> {
         .expect("failed to start Tokio runtime");
 
     let data_dir = default_data_dir();
+    // Release builds have no console, so a panic would vanish without this.
+    let crash_log = data_dir.join("crash.log");
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let _ = std::fs::write(&crash_log, format!("{info}\n\n{bt}"));
+        default_hook(info);
+    }));
     let db = Database::open(data_dir.join("gravix.db")).expect("failed to open Gravix database");
     let vault_key = HybridKeyPair::load_or_generate(data_dir.join("vault.gxkey"))
         .expect("failed to initialize post-quantum hybrid vault key");

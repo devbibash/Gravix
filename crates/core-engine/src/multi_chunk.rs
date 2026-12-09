@@ -54,7 +54,12 @@ pub struct MultiChunkReport {
 
 #[derive(Debug, Clone)]
 pub enum PoolControlCmd {
-    SetAdapterEnabled { adapter_id: String, enabled: bool },
+    SetAdapterEnabled {
+        adapter_id: String,
+        enabled: bool,
+    },
+    /// A network that came online after the download started; ignored if already in use.
+    AddConnector(BoundConnector),
 }
 
 #[derive(Debug, Clone)]
@@ -178,7 +183,7 @@ where
         });
     }
 
-    let pools: Vec<Arc<AdapterPool>> = ctx
+    let mut pools: Vec<Arc<AdapterPool>> = ctx
         .connectors
         .into_iter()
         .map(|c| Arc::new(AdapterPool::new(c, ctx.config.adaptive.clone())))
@@ -305,6 +310,13 @@ where
                             on_notice(MultiChunkNotice::AdapterToggled { adapter_id, enabled });
                         }
                     }
+                    PoolControlCmd::AddConnector(connector) => {
+                        if !pools.iter().any(|p| p.connector.adapter_id == connector.adapter_id) {
+                            let adapter_id = connector.adapter_id.clone();
+                            pools.push(Arc::new(AdapterPool::new(connector, ctx.config.adaptive.clone())));
+                            on_notice(MultiChunkNotice::AdapterToggled { adapter_id, enabled: true });
+                        }
+                    }
                 }
             }
             maybe_msg = msg_rx.recv() => {
@@ -413,17 +425,19 @@ where
                     .iter()
                     .map(|p| p.bytes_downloaded.load(Ordering::Relaxed))
                     .sum();
-                let in_flight = scheduler.in_flight_bytes();
+                let in_flight_by_adapter = scheduler.in_flight_bytes_by_adapter();
+                let in_flight: u64 = in_flight_by_adapter.values().sum();
                 let live_bytes = (completed_bytes + in_flight).min(ctx.total_size);
                 let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
                 let speed_bps = ((total_session_bytes + in_flight) as f64 / elapsed) as u64;
-                // Same session-average method as the total, but from the bytes each
-                // network's pool actually delivered.
+                // Same method as the total, so the network cards add up to the row's speed.
                 let adapter_speeds = pools
                     .iter()
                     .map(|p| {
-                        let bytes = p.bytes_downloaded.load(Ordering::Relaxed);
-                        (p.connector.adapter_id.clone(), (bytes as f64 / elapsed) as u64)
+                        let id = &p.connector.adapter_id;
+                        let bytes = p.bytes_downloaded.load(Ordering::Relaxed)
+                            + in_flight_by_adapter.get(id).copied().unwrap_or(0);
+                        (id.clone(), (bytes as f64 / elapsed) as u64)
                     })
                     .collect();
                 let adapter_errors = pools

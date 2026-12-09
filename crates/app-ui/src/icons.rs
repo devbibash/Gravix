@@ -22,10 +22,11 @@ pub enum IconKind {
     ArchiveBox,
     DocPage,
     Refresh,
-    Pencil,
-    Palette,
     SortArrows,
-    Flag,
+    Search,
+    Folder,
+    Wifi,
+    Download,
 }
 
 pub fn paint_icon(p: &Painter, rect: Rect, kind: IconKind, color: Color32) {
@@ -263,22 +264,6 @@ pub fn paint_icon(p: &Painter, rect: Rect, kind: IconKind, color: Color32) {
                 p.line_segment([tip, tip - dir * head - n * head * 0.7], s);
             }
         }
-        IconKind::Pencil => {
-            p.line_segment(
-                [
-                    pos2(c.x - r * 0.65, c.y + r * 0.65),
-                    pos2(c.x + r * 0.65, c.y - r * 0.65),
-                ],
-                s,
-            );
-            p.circle_filled(pos2(c.x - r * 0.72, c.y + r * 0.72), 1.4_f32, color);
-        }
-        IconKind::Palette => {
-            p.circle_stroke(c, r * 0.85, s);
-            p.circle_filled(pos2(c.x - r * 0.28, c.y - r * 0.2), 1.4_f32, color);
-            p.circle_filled(pos2(c.x + r * 0.28, c.y - r * 0.2), 1.4_f32, color);
-            p.circle_filled(pos2(c.x, c.y + r * 0.3), 1.4_f32, color);
-        }
         IconKind::SortArrows => {
             let x1 = c.x - r * 0.38;
             let x2 = c.x + r * 0.38;
@@ -299,17 +284,64 @@ pub fn paint_icon(p: &Painter, rect: Rect, kind: IconKind, color: Color32) {
                 s,
             );
         }
-        IconKind::Flag => {
-            let pole_x = c.x - r * 0.6;
+        IconKind::Search => {
+            let lens = pos2(c.x - r * 0.18, c.y - r * 0.18);
+            p.circle_stroke(lens, r * 0.62, s);
             p.line_segment(
-                [pos2(pole_x, c.y - r * 0.85), pos2(pole_x, c.y + r * 0.85)],
+                [
+                    pos2(c.x + r * 0.28, c.y + r * 0.28),
+                    pos2(c.x + r * 0.9, c.y + r * 0.9),
+                ],
                 s,
             );
-            let flag_r = Rect::from_min_max(
-                pos2(pole_x, c.y - r * 0.8),
-                pos2(c.x + r * 0.65, c.y + r * 0.05),
-            );
-            p.rect_stroke(flag_r, CornerRadius::ZERO, s, egui::StrokeKind::Inside);
+        }
+        IconKind::Folder => {
+            let (l, rt, t, b) = (c.x - r, c.x + r, c.y - r * 0.7, c.y + r * 0.75);
+            let tab = vec![
+                pos2(l, b),
+                pos2(l, t),
+                pos2(c.x - r * 0.25, t),
+                pos2(c.x, t + r * 0.3),
+                pos2(rt, t + r * 0.3),
+                pos2(rt, b),
+                pos2(l, b),
+            ];
+            p.add(egui::Shape::line(tab, s));
+        }
+        IconKind::Wifi => {
+            use std::f32::consts::PI;
+            let base = pos2(c.x, c.y + r * 0.7);
+            for k in [0.45_f32, 0.9, 1.35] {
+                let rr = r * k;
+                let pts: Vec<Pos2> = (0..=10)
+                    .map(|i| {
+                        let a = -PI * 0.75 + (PI * 0.5) * i as f32 / 10.0;
+                        pos2(base.x + rr * a.cos(), base.y + rr * a.sin())
+                    })
+                    .collect();
+                p.add(egui::Shape::line(pts, s));
+            }
+            p.circle_filled(base, 1.4_f32, color);
+        }
+        IconKind::Download => {
+            p.line_segment([pos2(c.x, c.y - r), pos2(c.x, c.y + r * 0.35)], s);
+            p.add(egui::Shape::line(
+                vec![
+                    pos2(c.x - r * 0.5, c.y - r * 0.1),
+                    pos2(c.x, c.y + r * 0.4),
+                    pos2(c.x + r * 0.5, c.y - r * 0.1),
+                ],
+                s,
+            ));
+            p.add(egui::Shape::line(
+                vec![
+                    pos2(c.x - r, c.y + r * 0.4),
+                    pos2(c.x - r, c.y + r),
+                    pos2(c.x + r, c.y + r),
+                    pos2(c.x + r, c.y + r * 0.4),
+                ],
+                s,
+            ));
         }
     }
 }
@@ -364,7 +396,7 @@ pub fn icon_label_button(
             visuals.bg_stroke
         };
 
-        ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+        ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
         if stroke != Stroke::NONE {
             ui.painter().rect_stroke(
                 rect,
@@ -378,7 +410,13 @@ pub fn icon_label_button(
             pos2(rect.left() + pad.x + icon_sz * 0.5, rect.center().y),
             vec2(icon_sz, icon_sz),
         );
-        paint_icon(ui.painter(), icon_rect, icon, text_col);
+        // Secondary buttons get a red icon; disabled ones stay grey.
+        let icon_col = if primary_fill.is_none() && ui.is_enabled() {
+            crate::theme::ACCENT_PRIMARY
+        } else {
+            text_col
+        };
+        paint_icon(ui.painter(), icon_rect, icon, icon_col);
 
         let text_pos: Pos2 = pos2(
             icon_rect.right() + gap,
@@ -387,5 +425,71 @@ pub fn icon_label_button(
         ui.painter().galley(text_pos, galley, text_col);
     }
 
+    resp
+}
+
+/// Compact frameless icon button for download rows; the hover text names the action.
+pub fn icon_button(ui: &mut Ui, icon: IconKind, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(6),
+                ui.visuals().widgets.hovered.bg_fill,
+            );
+        }
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(15.0, 15.0));
+        paint_icon(ui.painter(), icon_rect, icon, crate::theme::ACCENT_PRIMARY);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Square button with a soft rose fill and a red icon (download card actions).
+pub fn tinted_icon_button(ui: &mut Ui, icon: IconKind, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() {
+            crate::theme::LIGHT_PILL_BG
+        } else {
+            crate::theme::LIGHT_ROW_SEL
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, crate::theme::CHUNK_QUEUED_BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(15.0, 15.0));
+        paint_icon(ui.painter(), icon_rect, icon, crate::theme::ACCENT_PRIMARY);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Frameless icon + text link ("Re-check", "Date added").
+pub fn text_icon_button(ui: &mut Ui, icon: IconKind, label: &str) -> Response {
+    let font = egui::FontId::proportional(13.5);
+    let col = ui.visuals().text_color();
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, col);
+    let size = vec2(14.0 + 6.0 + galley.size().x + 8.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), ui.visuals().faint_bg_color);
+        }
+        let icon_rect =
+            Rect::from_center_size(pos2(rect.left() + 11.0, rect.center().y), vec2(13.0, 13.0));
+        paint_icon(ui.painter(), icon_rect, icon, col);
+        ui.painter().galley(
+            pos2(
+                icon_rect.right() + 6.0,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            col,
+        );
+    }
     resp
 }

@@ -18,6 +18,7 @@ pub use benchmark::{
 pub use engine::{AddDownloadRequest, DownloadEngine, SecurityPolicy};
 pub use error::{EngineError, EngineResult};
 pub use events::{EngineEvent, LogLevel};
+pub use gravix_protocols::Cookie;
 pub use gravix_storage::{
     AllowancePeriod, DataAllowanceRecord, DownloadId, DownloadRecord, DownloadStatus,
     HybridKeyPair, HybridPublicKey, NetworkContributionRecord, QueueRuleRecord, PQ_SUITE_LABEL,

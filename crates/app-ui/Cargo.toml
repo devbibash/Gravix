@@ -9,6 +9,7 @@ name = "gravix-ui"
 path = "src/main.rs"
 
 [dependencies]
+arboard = { version = "3", default-features = false }
 bytes.workspace = true
 chrono.workspace = true
 directories.workspace = true

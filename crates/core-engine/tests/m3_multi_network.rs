@@ -493,3 +493,55 @@ async fn mid_download_disable_adapter_reassigns_chunks_without_restarting() {
     assert_eq!(done.status, DownloadStatus::Completed);
     assert_eq!(std::fs::read(done.target_path()).unwrap(), payload);
 }
+
+#[tokio::test]
+async fn network_that_comes_online_mid_download_joins_it() {
+    require_secondary_loopback!();
+    let payload = make_payload(8 * 1024 * 1024);
+    let server = FaultServer::start(FaultServerConfig {
+        payload: payload.clone(),
+        throttle_delay: Duration::from_millis(5),
+        max_concurrent_conns: 16,
+        ..Default::default()
+    })
+    .await;
+    let dir = tempdir().unwrap();
+    let engine = DownloadEngine::with_config(
+        Database::open_in_memory().unwrap(),
+        MultiChunkConfig {
+            chunk_size_override: Some(64 * 1024),
+            enable_tail_racing: false,
+            ..Default::default()
+        },
+    );
+    let net_a = BoundConnector::for_local_ip("net-a", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+    let net_b = BoundConnector::for_local_ip("net-b", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+    engine.set_connectors(vec![net_a.clone()]);
+
+    let rec = engine
+        .add_download(AddDownloadRequest {
+            url: server.url("/throttle"),
+            save_dir: dir.path().to_path_buf(),
+            filename: None,
+            expected_sha256: Some(sha256_hex(&payload)),
+            auto_start: true,
+            streams: None,
+            adapters: None,
+        })
+        .await
+        .unwrap();
+
+    // Ethernet plugged in after the download started.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    engine.set_connectors(vec![net_a, net_b]);
+
+    let done = engine.wait_for_finish(rec.id).await.unwrap();
+    assert_eq!(done.status, DownloadStatus::Completed);
+    let stats = engine.network_contributions(rec.id).unwrap();
+    assert!(
+        stats
+            .iter()
+            .any(|s| s.adapter_id == "net-b" && s.bytes_downloaded > 0),
+        "net-b joined mid-download but carried no bytes: {stats:?}"
+    );
+}

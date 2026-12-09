@@ -14,8 +14,8 @@ use chrono::{DateTime, Local, Utc};
 use futures_util::StreamExt;
 use gravix_net_bind::{AdapterInfo, BoundConnector, DEFAULT_ADAPTER_ID};
 use gravix_protocols::{
-    filename_from_url, sanitize_filename, ByteRange, DownloadSource, HttpClientConfig, HttpSource,
-    ProbeMetadata, ProtocolError, Validators,
+    filename_from_url, sanitize_filename, ByteRange, Cookie, DownloadSource, HttpClientConfig,
+    HttpSource, ProbeMetadata, ProtocolError, Validators,
 };
 use gravix_storage::{
     decrypt_file_hybrid, encrypt_file_hybrid, AllowancePeriod, DataAllowanceRecord, Database,
@@ -95,6 +95,8 @@ pub struct DownloadEngine {
     /// Headers sent with every request of a download (browser cookies, referrer).
     // shortcut: kept in memory only, so a logged-in download resumed after an app restart needs the link sent again; persist sealed with the vault key if users hit it.
     request_headers: Arc<Mutex<HashMap<DownloadId, Headers>>>,
+    /// Browser cookies of a download, with their scope, so login redirects keep working.
+    request_cookies: Arc<Mutex<HashMap<DownloadId, Vec<Cookie>>>>,
     reports: Arc<Mutex<HashMap<DownloadId, MultiChunkReport>>>,
     default_config: Arc<Mutex<MultiChunkConfig>>,
     connectors: Arc<Mutex<Vec<BoundConnector>>>,
@@ -134,6 +136,7 @@ impl DownloadEngine {
             stream_overrides: Arc::new(Mutex::new(HashMap::new())),
             adapter_selections: Arc::new(Mutex::new(HashMap::new())),
             request_headers: Arc::new(Mutex::new(HashMap::new())),
+            request_cookies: Arc::new(Mutex::new(HashMap::new())),
             reports: Arc::new(Mutex::new(HashMap::new())),
             default_config: Arc::new(Mutex::new(config)),
             connectors: Arc::new(Mutex::new(vec![BoundConnector::default_system()])),
@@ -310,11 +313,27 @@ impl DownloadEngine {
     }
 
     pub fn set_connectors(&self, connectors: Vec<BoundConnector>) {
+        let detected = !connectors.is_empty();
         let list = if connectors.is_empty() {
             vec![BoundConnector::default_system()]
         } else {
             connectors
         };
+        // Running downloads pick up networks that came online after they started.
+        if detected {
+            let selections = self
+                .adapter_selections
+                .lock()
+                .expect("selections mutex poisoned");
+            let active = self.active.lock().expect("active mutex poisoned");
+            for (id, task) in active.iter() {
+                for c in &list {
+                    if selections.get(id).is_none_or(|s| s.contains(&c.adapter_id)) {
+                        let _ = task.ctrl_tx.send(PoolControlCmd::AddConnector(c.clone()));
+                    }
+                }
+            }
+        }
         *self.connectors.lock().expect("connectors mutex poisoned") = list;
     }
 
@@ -453,15 +472,18 @@ impl DownloadEngine {
     }
 
     pub async fn add_download(&self, req: AddDownloadRequest) -> EngineResult<DownloadRecord> {
-        self.add_download_with_headers(req, Vec::new()).await
+        self.add_download_with_headers(req, Vec::new(), Vec::new())
+            .await
     }
 
-    /// Add a download whose requests carry `headers`, such as the browser's cookies
-    /// for a logged-in link. Cookies are still dropped on cross-origin redirects.
+    /// Add a download whose requests carry `headers` (referrer, user agent) and the
+    /// browser's `cookies` for a logged-in link. Each cookie only goes to the hosts it
+    /// belongs to, also across redirects.
     pub async fn add_download_with_headers(
         &self,
         req: AddDownloadRequest,
         headers: Vec<(String, String)>,
+        cookies: Vec<Cookie>,
     ) -> EngineResult<DownloadRecord> {
         let initial_name = match req.filename.as_deref() {
             Some(name) => sanitize_filename(name),
@@ -507,6 +529,12 @@ impl DownloadEngine {
                 .lock()
                 .expect("headers mutex poisoned")
                 .insert(rec.id, headers);
+        }
+        if !cookies.is_empty() {
+            self.request_cookies
+                .lock()
+                .expect("cookies mutex poisoned")
+                .insert(rec.id, cookies);
         }
 
         self.emit(EngineEvent::Added {
@@ -651,6 +679,7 @@ impl DownloadEngine {
             self.stream_overrides.lock().unwrap().remove(&id);
             self.adapter_selections.lock().unwrap().remove(&id);
             self.request_headers.lock().unwrap().remove(&id);
+            self.request_cookies.lock().unwrap().remove(&id);
             self.reports.lock().unwrap().remove(&id);
             self.emit(EngineEvent::Removed { id });
             Ok(())
@@ -857,6 +886,13 @@ impl DownloadEngine {
                 .get(&id)
                 .cloned()
                 .unwrap_or_default(),
+            cookies: self
+                .request_cookies
+                .lock()
+                .expect("cookies mutex poisoned")
+                .get(&id)
+                .cloned()
+                .unwrap_or_default(),
             enable_pq_hybrid_tls: sec.enable_pq_hybrid_tls,
             https_only: sec.https_only,
             block_https_downgrade: sec.block_https_downgrade,
@@ -1060,6 +1096,9 @@ impl DownloadEngine {
 
         let id = rec.id;
         let engine_ref = self.clone();
+        // The list reads bytes from the database, so save progress while running.
+        let mut live_rec = rec.clone();
+        let mut last_saved = Instant::now();
         let report = run_multi_chunk(ctx, cancel_rx, ctrl_rx, move |notice| match notice {
             MultiChunkNotice::Progress {
                 downloaded_bytes,
@@ -1067,6 +1106,12 @@ impl DownloadEngine {
                 adapter_speeds,
                 adapter_errors,
             } => {
+                if last_saved.elapsed() >= Duration::from_secs(1) {
+                    live_rec.downloaded_bytes = downloaded_bytes;
+                    live_rec.updated_at = Utc::now();
+                    let _ = engine_ref.db.update_download(&live_rec);
+                    last_saved = Instant::now();
+                }
                 engine_ref.emit(EngineEvent::Progress {
                     id,
                     downloaded_bytes,

@@ -20,6 +20,28 @@ async function cookieHeader(url) {
   }
 }
 
+// The site a host belongs to: "takeout-download.usercontent.google.com" -> "google.com".
+// shortcut: guesses two-part suffixes (co.uk, com.au) instead of using the public suffix list.
+function siteOf(host) {
+  const parts = host.split(".");
+  const n = parts.length >= 3 && parts[parts.length - 1].length === 2 && parts[parts.length - 2].length <= 3 ? 3 : 2;
+  return parts.slice(-n).join(".");
+}
+
+// Every cookie of the link's site, with its scope. Logins like Google's bounce the
+// download through other hosts of the site (accounts.google.com); Gravix sends each
+// cookie only to the hosts it belongs to, as the browser would.
+async function cookieList(url) {
+  try {
+    const cookies = await chrome.cookies.getAll({ domain: siteOf(new URL(url).hostname) });
+    return cookies.map(({ name, value, domain, hostOnly, path, secure }) => ({
+      name, value, domain, hostOnly, path, secure,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 /** Send a link to Gravix. Resolves true if Gravix accepted it. */
 async function sendToGravix(url, referrer, filename) {
   if (!/^https?:\/\//i.test(url)) return false;
@@ -32,6 +54,7 @@ async function sendToGravix(url, referrer, filename) {
         referrer: referrer || "",
         filename: filename || "",
         cookies: await cookieHeader(url),
+        cookieList: await cookieList(url),
         userAgent: navigator.userAgent,
       }),
     });

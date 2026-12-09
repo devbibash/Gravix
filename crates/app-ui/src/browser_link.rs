@@ -6,7 +6,7 @@
 //! JSON POST needs a CORS preflight this server never approves.
 
 use bytes::Bytes;
-use gravix_core_engine::{AddDownloadRequest, DownloadEngine};
+use gravix_core_engine::{AddDownloadRequest, Cookie, DownloadEngine};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -19,7 +19,8 @@ use std::path::PathBuf;
 use tokio::net::TcpListener;
 
 pub const PORT: u16 = 17892;
-const MAX_BODY: usize = 64 * 1024;
+// A Google account sends ~100 cookies across its hosts.
+const MAX_BODY: usize = 512 * 1024;
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct LinkRequest {
@@ -31,6 +32,10 @@ pub struct LinkRequest {
     /// `name=value; name2=value2`, as the browser would send it.
     #[serde(default)]
     pub cookies: Option<String>,
+    /// The site's cookies with their scope, so login redirects (accounts.google.com)
+    /// get the cookies a browser would send there. Preferred over `cookies`.
+    #[serde(default, rename = "cookieList")]
+    pub cookie_list: Vec<Cookie>,
     /// The browser's own User-Agent; sites often tie login cookies to it.
     #[serde(default, rename = "userAgent")]
     pub user_agent: Option<String>,
@@ -42,7 +47,11 @@ impl LinkRequest {
         if let Some(ua) = self.user_agent.as_deref().filter(|u| !u.is_empty()) {
             h.push(("User-Agent".to_string(), ua.to_string()));
         }
-        if let Some(c) = self.cookies.as_deref().filter(|c| !c.is_empty()) {
+        if let Some(c) = self
+            .cookies
+            .as_deref()
+            .filter(|c| !c.is_empty() && self.cookie_list.is_empty())
+        {
             h.push(("Cookie".to_string(), c.to_string()));
         }
         if let Some(r) = self.referrer.as_deref().filter(|r| !r.is_empty()) {
@@ -138,6 +147,7 @@ async fn handle(
                 Err((status, msg)) => (status, msg.to_string()),
                 Ok(link) => {
                     let headers = link.headers();
+                    let cookies = link.cookie_list;
                     let add = AddDownloadRequest {
                         url: link.url,
                         save_dir,
@@ -147,7 +157,10 @@ async fn handle(
                         streams: None,
                         adapters: None,
                     };
-                    match engine.add_download_with_headers(add, headers).await {
+                    match engine
+                        .add_download_with_headers(add, headers, cookies)
+                        .await
+                    {
                         Ok(_) => (StatusCode::OK, "added".to_string()),
                         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()),
                     }
@@ -188,6 +201,12 @@ mod tests {
             ]
         );
         assert!(parse_add(Some("moz-extension://x"), JSON, body).is_ok());
+
+        // Scoped cookies replace the flat Cookie header.
+        let scoped = br#"{"url":"https://a.example/f","cookies":"sid=1","cookieList":[{"name":"sid","value":"1","domain":".example","hostOnly":false,"path":"/","secure":true}]}"#;
+        let link = parse_add(EXT, JSON, scoped).unwrap();
+        assert_eq!(link.cookie_list.len(), 1);
+        assert!(link.headers().iter().all(|(k, _)| k != "Cookie"));
 
         // Web pages, missing origin, wrong content type, bad scheme, bad JSON
         assert_eq!(

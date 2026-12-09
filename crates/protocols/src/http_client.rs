@@ -1,3 +1,4 @@
+use crate::cookies::{Cookie, CookieJar};
 use crate::error::{ProtocolError, ProtocolResult};
 use crate::filename::{filename_from_content_disposition, filename_from_url};
 use crate::pq_tls::{classical_crypto_provider, is_pq_hybrid_group, pq_hybrid_crypto_provider};
@@ -27,6 +28,8 @@ const USER_AGENT: &str = "GravixDownloader/0.1";
 #[derive(Debug, Clone)]
 pub struct HttpClientConfig {
     pub extra_headers: Vec<(String, String)>,
+    /// Browser cookies for the link's site; each goes only to the hosts it belongs to.
+    pub cookies: Vec<Cookie>,
     /// Offer post-quantum hybrid `X25519MLKEM768` (`0x11ec`) in TLS 1.3 ClientHello.
     pub enable_pq_hybrid_tls: bool,
     /// Block unencrypted `http://` URLs.
@@ -39,6 +42,7 @@ impl Default for HttpClientConfig {
     fn default() -> Self {
         Self {
             extra_headers: Vec::new(),
+            cookies: Vec::new(),
             enable_pq_hybrid_tls: true,
             https_only: false,
             block_https_downgrade: true,
@@ -52,6 +56,8 @@ pub struct HttpSource {
     /// Where the probe's redirects ended. Chunks go straight there, so a redirector that
     /// picks a random mirror per request (VideoLAN, SourceForge) serves every chunk from one.
     resolved: std::sync::Mutex<Option<Url>>,
+    /// Browser cookies plus any set during redirects (login hops like accounts.google.com).
+    jar: CookieJar,
 }
 
 impl HttpSource {
@@ -64,22 +70,15 @@ impl HttpSource {
         let parsed = Url::parse(url).map_err(|e| ProtocolError::InvalidUrl(e.to_string()))?;
         let parsed = crate::gdrive::drive_direct_url(&parsed).unwrap_or(parsed);
         match parsed.scheme() {
-            "https" => Ok(Self {
+            "http" if config.https_only => {
+                Err(ProtocolError::InsecureSchemeBlocked(url.to_string()))
+            }
+            "https" | "http" => Ok(Self {
                 url: parsed,
                 resolved: Default::default(),
+                jar: CookieJar::new(config.cookies.clone()),
                 config,
             }),
-            "http" => {
-                if config.https_only {
-                    Err(ProtocolError::InsecureSchemeBlocked(url.to_string()))
-                } else {
-                    Ok(Self {
-                        url: parsed,
-                        resolved: Default::default(),
-                        config,
-                    })
-                }
-            }
             other => Err(ProtocolError::UnsupportedScheme(other.to_string())),
         }
     }
@@ -106,7 +105,18 @@ impl HttpSource {
                     connector,
                 )
                 .await?;
+            for sc in resp.headers().get_all(header::SET_COOKIE) {
+                if let Ok(sc) = sc.to_str() {
+                    self.jar.store(&current_url, sc);
+                }
+            }
             let status = resp.status();
+            // Host and path only: queries and cookies can carry login tokens.
+            tracing::debug!(
+                "{method} {}{} -> {status}",
+                current_url.host_str().unwrap_or(""),
+                current_url.path()
+            );
 
             if matches!(
                 status,
@@ -213,6 +223,13 @@ impl HttpSource {
         }
         for (name, val) in extra_headers {
             req_builder = req_builder.header(name, val);
+        }
+        if let Some(c) = self
+            .jar
+            .header_for(url)
+            .and_then(|c| HeaderValue::from_str(&c).ok())
+        {
+            req_builder = req_builder.header(header::COOKIE, c);
         }
 
         let req = req_builder

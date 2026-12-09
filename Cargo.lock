@@ -2138,6 +2138,7 @@ dependencies = [
 name = "gravix-app-ui"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "bytes",
  "chrono",
  "directories 5.0.1",

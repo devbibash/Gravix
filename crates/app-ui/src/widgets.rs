@@ -1,12 +1,12 @@
 use crate::fonts::semibold_text;
 use crate::format::{format_speed_parts, FileCategory};
 use crate::icons::{paint_icon, IconKind};
-use crate::theme::{ACCENT_PRIMARY, ADAPTER_PALETTE, LIGHT_MUTED};
+use crate::theme::{ACCENT_PRIMARY, ADAPTER_PALETTE, ICON_TINT, LIGHT_MUTED};
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, Layout, Pos2, Rect, Response, RichText, Sense,
     Stroke, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
 };
-use gravix_net_bind::{AdapterHealth, AdapterKind};
+use gravix_net_bind::AdapterHealth;
 
 pub struct ProgressSegment {
     pub adapter_name: String,
@@ -14,40 +14,20 @@ pub struct ProgressSegment {
     pub fraction: f32,
 }
 
-fn load_convergence_mark_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let cache_id = egui::Id::new("gravix_convergence_mark_tex_v1");
-    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(cache_id)) {
-        return Some(handle);
-    }
-    const PNG_BYTES: &[u8] = include_bytes!("../../../assets/convergence-mark-ui.png");
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(PNG_BYTES));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    buf.truncate(info.buffer_size());
-    let color_image =
-        egui::ColorImage::from_rgba_unmultiplied([info.width as usize, info.height as usize], &buf);
-    let handle = ctx.load_texture(
-        "gravix_convergence_mark",
-        color_image,
-        egui::TextureOptions::LINEAR,
-    );
-    ctx.data_mut(|d| d.insert_temp(cache_id, handle.clone()));
-    Some(handle)
-}
-
-/// Gravix multi-stream convergence mark rendered in the toolbar next to the wordmark.
+/// Brand mark: a crimson rounded square with a white download arrow.
 pub fn gravix_logo_mark(ui: &mut Ui) {
-    let size = vec2(30.0, 22.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
-    if let Some(tex) = load_convergence_mark_texture(ui.ctx()) {
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
-    }
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(7), ACCENT_PRIMARY);
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), vec2(14.0, 14.0)),
+        IconKind::Download,
+        Color32::WHITE,
+    );
 }
 
 /// Custom-painted iOS/modern pill toggle switch.
@@ -120,9 +100,8 @@ pub fn sparkline(ui: &mut Ui, history: &[u64], color: Color32, size: Vec2) {
     p.add(egui::Shape::line(pts, Stroke::new(1.7_f32, color)));
 }
 
-/// Discrete vertical pill-tick segmented progress bar matching the Gravix design.
-/// Filled capsules are colored proportionally per contributing network; active frontier
-/// capsules are outlined in indigo; remaining capsules are muted gray.
+/// Chunk progress drawn as rows of red triangle tiles; in-flight tiles are pale red,
+/// remaining ones grey. Hover lists each network's share.
 pub fn pill_tick_progress_bar(
     ui: &mut Ui,
     total_fraction: f32,
@@ -130,8 +109,13 @@ pub fn pill_tick_progress_bar(
     is_active: bool,
     accessible_label: &str,
 ) -> Response {
+    // Chunks are drawn as small "three-triangle" tiles in ROWS rows, filled row by row.
+    const ROWS: usize = 3;
+    let tri_w = 10.0_f32;
+    let tri_h = 8.7_f32;
+    let gap = 3.0_f32;
     let avail_w = ui.available_width().max(120.0);
-    let height = 11.0;
+    let height = ROWS as f32 * tri_h + (ROWS - 1) as f32 * gap;
     let (rect, response) = ui.allocate_exact_size(vec2(avail_w, height), Sense::hover());
 
     response.widget_info(|| {
@@ -144,64 +128,41 @@ pub fn pill_tick_progress_bar(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let pill_w = 4.5_f32;
-        let gap = 2.5_f32;
-        let count = ((rect.width() + gap) / (pill_w + gap)).floor().max(10.0) as usize;
+        let per_row = ((rect.width() + gap) / (tri_w + gap)).floor().max(10.0) as usize;
+        let count = per_row * ROWS;
         let filled_total =
             ((total_fraction.clamp(0.0, 1.0) * count as f32).round() as usize).min(count);
-
-        // Build per-pill color assignment from contributing network fractions
-        let mut pill_colors: Vec<Color32> = Vec::with_capacity(filled_total);
-        let seg_sum: f32 = segments.iter().map(|s| s.fraction.max(0.0)).sum();
-        if !segments.is_empty() && seg_sum > 0.0 && filled_total > 0 {
-            // Interleave networks pill by pill in proportion to their share, the way
-            // chunks from parallel streams actually land: each pill goes to the network
-            // that is furthest behind its target count.
-            let mut assigned = vec![0f32; segments.len()];
-            for i in 0..filled_total {
-                let pos = (i + 1) as f32;
-                let mut best = 0;
-                let mut best_deficit = f32::MIN;
-                for (s, seg) in segments.iter().enumerate() {
-                    let deficit = (seg.fraction.max(0.0) / seg_sum) * pos - assigned[s];
-                    if deficit > best_deficit {
-                        best_deficit = deficit;
-                        best = s;
-                    }
-                }
-                assigned[best] += 1.0;
-                pill_colors.push(segments[best].color);
-            }
-        } else {
-            pill_colors.resize(filled_total, ACCENT_PRIMARY);
-        }
-
-        let in_flight_pills = if is_active && filled_total < count {
+        let in_flight = if is_active && filled_total < count {
             3.min(count - filled_total)
         } else {
             0
         };
         let pending_col = if ui.visuals().dark_mode {
-            Color32::from_rgb(51, 58, 78)
+            Color32::from_rgb(64, 50, 60)
         } else {
-            Color32::from_rgb(226, 230, 238)
+            Color32::from_rgb(222, 222, 232)
         };
+        let dark_red = Color32::from_rgb(190, 18, 60);
 
         for i in 0..count {
-            let x = rect.left() + i as f32 * (pill_w + gap);
-            let pill = Rect::from_min_size(pos2(x, rect.top()), vec2(pill_w, height));
-            if let Some(&col) = pill_colors.get(i) {
-                p.rect_filled(pill, CornerRadius::same(2), col);
-            } else if i < filled_total + in_flight_pills {
-                p.rect_stroke(
-                    pill,
-                    CornerRadius::same(2),
-                    Stroke::new(1.3_f32, ACCENT_PRIMARY),
-                    egui::StrokeKind::Inside,
-                );
+            let (row, colm) = (i / per_row, i % per_row);
+            let min = pos2(
+                rect.left() + colm as f32 * (tri_w + gap),
+                rect.top() + row as f32 * (tri_h + gap),
+            );
+            let col = if i < filled_total {
+                // Older chunks a touch darker, the newest ones bright red.
+                if i + 2 < filled_total {
+                    dark_red
+                } else {
+                    ACCENT_PRIMARY
+                }
+            } else if i < filled_total + in_flight {
+                ACCENT_PRIMARY.linear_multiply(0.45)
             } else {
-                p.rect_filled(pill, CornerRadius::same(2), pending_col);
-            }
+                pending_col
+            };
+            paint_tri_cluster(p, Rect::from_min_size(min, vec2(tri_w, tri_h)), col);
         }
     }
 
@@ -232,9 +193,13 @@ pub fn category_icon_box(ui: &mut Ui, category: FileCategory) {
         return;
     }
     let p = ui.painter();
-    let bg = ui.visuals().faint_bg_color;
-    let border = ui.visuals().widgets.noninteractive.bg_stroke;
-    p.rect_filled(rect, CornerRadius::same(8), bg);
+    let bg = if ui.visuals().dark_mode {
+        ACCENT_PRIMARY.linear_multiply(0.18)
+    } else {
+        ICON_TINT
+    };
+    let border = Stroke::new(1.0_f32, ACCENT_PRIMARY.linear_multiply(0.25));
+    p.rect_filled(rect, CornerRadius::same(10), bg);
     p.rect_stroke(
         rect,
         CornerRadius::same(8),
@@ -249,7 +214,7 @@ pub fn category_icon_box(ui: &mut Ui, category: FileCategory) {
         FileCategory::Documents | FileCategory::Other => IconKind::DocPage,
     };
     let icon_rect = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
-    paint_icon(p, icon_rect, icon, LIGHT_MUTED);
+    paint_icon(p, icon_rect, icon, ACCENT_PRIMARY);
 }
 
 pub fn health_color(health: AdapterHealth) -> Color32 {
@@ -259,17 +224,6 @@ pub fn health_color(health: AdapterHealth) -> Color32 {
         AdapterHealth::Unstable => Color32::from_rgb(180, 118, 22),
         AdapterHealth::Restricted => Color32::from_rgb(180, 118, 22),
         AdapterHealth::Disconnected => Color32::from_rgb(148, 163, 184),
-    }
-}
-
-pub fn kind_subtitle(kind: AdapterKind) -> &'static str {
-    match kind {
-        AdapterKind::Ethernet => "Ethernet",
-        AdapterKind::Wifi => "Wi-Fi",
-        AdapterKind::Cellular => "USB tethering",
-        AdapterKind::Virtual => "Virtual adapter",
-        AdapterKind::Loopback => "Loopback",
-        AdapterKind::Other => "Network adapter",
     }
 }
 
@@ -292,21 +246,17 @@ pub fn health_advisory(health: AdapterHealth) -> Option<&'static str> {
     }
 }
 
-const ADVISORY_TEXT: Color32 = Color32::from_rgb(161, 98, 7);
-
-/// Fixed-size network card. The card always occupies exactly `size`, so a row of
-/// cards lines up evenly no matter how long a name or advisory is.
+/// Compact network card: icon tile, name + health, latency, sparkline, speed, switch.
+/// Rename and recolor live in the card's right-click menu.
 #[allow(clippy::too_many_arguments)]
 pub fn network_card(
     ui: &mut Ui,
     size: Vec2,
     id_salt: &str,
     name: &str,
-    kind: AdapterKind,
     color: Color32,
     health: AdapterHealth,
     speed_bps: u64,
-    peak_speed_bps: u64,
     speed_history: &[u64],
     rtt_ms: Option<u64>,
     session_errors: u64,
@@ -319,223 +269,219 @@ pub fn network_card(
         recolored: None,
     };
 
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, card_resp) = ui.allocate_exact_size(size, Sense::click().union(Sense::hover()));
     if !ui.is_rect_visible(rect) {
         return action;
     }
 
     let fill = ui.visuals().window_fill;
     let border = ui.visuals().widgets.noninteractive.bg_stroke;
-    ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
+    ui.painter()
+        .add(card_shadow().as_shape(rect, CornerRadius::same(12)));
+    ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(14),
+        CornerRadius::same(12),
         border,
         egui::StrokeKind::Inside,
     );
 
-    let inner = rect.shrink2(vec2(18.0, 16.0));
-    let w = inner.width();
+    let inner = rect.shrink2(vec2(16.0, 12.0));
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt(("network_card", id_salt))
             .max_rect(inner)
-            .layout(Layout::top_down(Align::Min)),
+            .layout(Layout::left_to_right(Align::Center)),
     );
     let ui = &mut child;
-    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.spacing_mut().item_spacing.x = 12.0;
 
-    // Header: colored dot, name + kind (truncated), toggle on the far side.
-    let toggle_w = 36.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 36.0), Sense::hover());
-        ui.painter().circle_filled(
-            pos2(dot_rect.center().x, dot_rect.top() + 10.0),
-            5.0_f32,
-            color,
-        );
-
-        let text_w = (w - 10.0 - toggle_w - 30.0).max(40.0);
-        ui.allocate_ui_with_layout(vec2(text_w, 36.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(text_w);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add(egui::Label::new(semibold_text(name, 14.5)).truncate());
-            ui.add(
-                egui::Label::new(
-                    RichText::new(kind_subtitle(kind))
-                        .size(12.0)
-                        .color(LIGHT_MUTED),
-                )
-                .truncate(),
-            );
-        });
-
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            // A network that can't carry downloads (Restricted / Disconnected / no
-            // internet) can't be switched on: the switch is locked and says why.
-            let usable = health.is_schedulable();
-            let mut is_on = enabled && usable;
-            ui.add_enabled_ui(usable, |ui| {
-                let resp = pill_toggle(ui, &mut is_on, &format!("Toggle network {name}"));
-                if resp.changed() {
-                    action.toggled = Some(is_on);
-                }
-                resp.on_disabled_hover_text(format!(
-                    "Can't be switched on while this network is {}.",
-                    health.label().to_lowercase()
-                ));
-            });
-        });
-    });
-
-    ui.add_space(10.0);
-
-    // Health line
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let hc = health_color(health);
-        let (r, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-        ui.painter().circle_filled(r.center(), 3.5_f32, hc);
-        ui.label(RichText::new(health.label()).size(12.5).color(hc));
-    });
-
-    ui.add_space(8.0);
-
-    // Speed readout + sparkline
-    let (speed_num, speed_unit) = format_speed_parts(speed_bps);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(semibold_text(speed_num, 26.0));
-        ui.add(egui::Label::new(
-            RichText::new(speed_unit).size(12.0).color(LIGHT_MUTED),
-        ));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let spark_w = (w * 0.42).clamp(70.0, 130.0);
-            sparkline(ui, speed_history, color, vec2(spark_w, 26.0));
-        });
-    });
-
-    ui.add_space(8.0);
-
-    // Throughput bar
-    let frac = if peak_speed_bps > 0 && enabled {
-        (speed_bps as f32 / peak_speed_bps as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let (bar_rect, _) = ui.allocate_exact_size(vec2(w, 5.0), Sense::hover());
+    // Icon tile in the network's color.
+    let (tile, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
     ui.painter()
-        .rect_filled(bar_rect, CornerRadius::same(3), ui.visuals().faint_bg_color);
-    if frac > 0.0 {
-        let fill = Rect::from_min_max(
-            bar_rect.min,
-            pos2(bar_rect.left() + bar_rect.width() * frac, bar_rect.bottom()),
-        );
-        ui.painter().rect_filled(fill, CornerRadius::same(3), color);
-    }
+        .rect_filled(tile, CornerRadius::same(9), color.linear_multiply(0.10));
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(tile.center(), vec2(16.0, 16.0)),
+        IconKind::Wifi,
+        color,
+    );
 
-    ui.add_space(12.0);
-
-    if let Some(advice) = health_advisory(health) {
-        ui.add(egui::Label::new(RichText::new(advice).size(12.0).color(ADVISORY_TEXT)).wrap());
-    }
-
-    // Bottom metadata row pinned to the card's bottom edge.
-    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-        ui.horizontal(|ui| {
-            let icons_w = 60.0;
-            let meta_w = (w - icons_w - 8.0).max(40.0);
-            let meta_text = if !health.is_schedulable() {
+    let right_w = 150.0;
+    let spark_w = 90.0;
+    let text_w = (inner.width() - 38.0 - right_w - spark_w - 36.0).max(80.0);
+    ui.allocate_ui_with_layout(
+        vec2(text_w, inner.height()),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_width(text_w);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(egui::Label::new(semibold_text(name, 14.0)).truncate());
+                let hc = health_color(health);
+                let (r, _) = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.0_f32, hc);
+                let label = if health == AdapterHealth::InternetAvailable {
+                    "Online"
+                } else {
+                    health.label()
+                };
+                ui.label(RichText::new(label).size(12.0).color(hc));
+            });
+            let meta = if let Some(advice) = health_advisory(health) {
+                advice.to_string()
+            } else if !health.is_schedulable() {
                 "Excluded automatically".to_string()
             } else {
                 let rtt = rtt_ms
                     .map(|ms| format!("{ms} ms"))
                     .unwrap_or_else(|| "—".to_string());
-                let err_word = if session_errors == 1 {
+                let word = if session_errors == 1 {
                     "error"
                 } else {
                     "errors"
                 };
-                format!("{rtt} · {session_errors} {err_word} this session")
+                format!("{rtt} · {session_errors} {word} this session")
             };
-            ui.allocate_ui_with_layout(vec2(meta_w, 30.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(meta_w);
-                ui.add(
-                    egui::Label::new(RichText::new(meta_text).size(12.0).color(LIGHT_MUTED)).wrap(),
-                );
-            });
+            ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(LIGHT_MUTED)).wrap());
+        },
+    );
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                // Frameless icon buttons, like the mockup.
-                let v = &mut ui.style_mut().visuals.widgets;
-                v.inactive.bg_stroke = Stroke::NONE;
-                v.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                v.inactive.bg_fill = Color32::TRANSPARENT;
-                v.hovered.bg_stroke = Stroke::NONE;
-                v.open.bg_stroke = Stroke::NONE;
-                ui.spacing_mut().button_padding = vec2(8.0, 5.0);
+    sparkline(ui, speed_history, color, vec2(spark_w, 24.0));
 
-                let color_btn = ui.menu_button("  ", |ui| {
-                    ui.label(semibold_text("Adapter color", 12.5));
-                    ui.horizontal(|ui| {
-                        for &swatch in ADAPTER_PALETTE {
-                            let (r, resp) =
-                                ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                            ui.painter().circle_filled(r.center(), 7.0_f32, swatch);
-                            if swatch == color {
-                                ui.painter().circle_stroke(
-                                    r.center(),
-                                    8.5_f32,
-                                    Stroke::new(1.5_f32, ui.visuals().text_color()),
-                                );
-                            }
-                            if resp.clicked() {
-                                action.recolored = Some(swatch);
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                });
-                paint_icon(
-                    ui.painter(),
-                    Rect::from_center_size(color_btn.response.rect.center(), vec2(15.0, 15.0)),
-                    IconKind::Palette,
-                    LIGHT_MUTED,
-                );
-                color_btn.response.on_hover_text("Change color");
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let usable = health.is_schedulable();
+        let mut is_on = enabled && usable;
+        ui.add_enabled_ui(usable, |ui| {
+            let resp = pill_toggle(ui, &mut is_on, &format!("Toggle network {name}"));
+            if resp.changed() {
+                action.toggled = Some(is_on);
+            }
+            resp.on_disabled_hover_text(format!(
+                "Can't be switched on while this network is {}.",
+                health.label().to_lowercase()
+            ));
+        });
+        let (num, unit) = format_speed_parts(if enabled { speed_bps } else { 0 });
+        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space((inner.height() - 36.0).max(0.0) * 0.5);
+            ui.label(semibold_text(num, 18.0));
+            ui.label(RichText::new(unit).size(11.5).color(LIGHT_MUTED));
+        });
+    });
 
-                let rename_btn = ui.menu_button("  ", |ui| {
-                    ui.label(semibold_text("Rename network", 12.5));
-                    let edit = ui.text_edit_singleline(rename_buf);
-                    if (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        || ui.button("Apply").clicked()
-                    {
-                        let trimmed = rename_buf.trim();
-                        if !trimmed.is_empty() {
-                            action.renamed = Some(trimmed.to_string());
-                        }
-                        ui.close_menu();
-                    }
-                });
-                paint_icon(
-                    ui.painter(),
-                    Rect::from_center_size(rename_btn.response.rect.center(), vec2(15.0, 15.0)),
-                    IconKind::Pencil,
-                    LIGHT_MUTED,
-                );
-                // Each time the box is opened it starts from the current name, so
-                // text typed and then abandoned isn't shown again.
-                if rename_btn.response.clicked() {
-                    *rename_buf = name.to_string();
+    card_resp.context_menu(|ui| {
+        ui.label(semibold_text("Rename network", 12.5));
+        if rename_buf.is_empty() {
+            *rename_buf = name.to_string();
+        }
+        let edit = ui.text_edit_singleline(rename_buf);
+        if (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || ui.button("Apply").clicked()
+        {
+            let trimmed = rename_buf.trim();
+            if !trimmed.is_empty() {
+                action.renamed = Some(trimmed.to_string());
+            }
+            rename_buf.clear();
+            ui.close_menu();
+        }
+        ui.separator();
+        ui.label(semibold_text("Adapter color", 12.5));
+        ui.horizontal(|ui| {
+            for &swatch in ADAPTER_PALETTE {
+                let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                ui.painter().circle_filled(r.center(), 7.0_f32, swatch);
+                if swatch == color {
+                    ui.painter().circle_stroke(
+                        r.center(),
+                        8.5_f32,
+                        Stroke::new(1.5_f32, ui.visuals().text_color()),
+                    );
                 }
-                rename_btn.response.on_hover_text("Rename network");
-            });
+                if resp.clicked() {
+                    action.recolored = Some(swatch);
+                    ui.close_menu();
+                }
+            }
         });
     });
 
     action
+}
+
+/// What one cell of a download's chunk strip shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChunkCell {
+    /// Fully written and checked, in the color of the network that fetched it.
+    Verified(Color32),
+    /// Partly written; the fraction is how much.
+    Downloading(f32, Color32),
+    /// Next in line for a free stream.
+    Queued,
+    Waiting,
+}
+
+impl ChunkCell {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Verified(_) => "verified",
+            Self::Downloading(..) => "downloading",
+            Self::Queued => "queued",
+            Self::Waiting => "waiting",
+        }
+    }
+}
+
+pub const CHUNK_COLS: usize = 48;
+
+/// Two rows of square chunk cells spanning the card. Returns the clicked cell.
+pub fn chunk_strip(ui: &mut Ui, cells: &[ChunkCell], selected: usize) -> Option<usize> {
+    let gap = 5.0;
+    let w = ui.available_width().max(200.0);
+    let cell_w = (w - gap * (CHUNK_COLS - 1) as f32) / CHUNK_COLS as f32;
+    let cell_h = cell_w.clamp(8.0, 18.0);
+    let rows = cells.len().div_ceil(CHUNK_COLS).max(1);
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(w, rows as f32 * cell_h + (rows - 1) as f32 * gap),
+        Sense::hover(),
+    );
+    let mut clicked = None;
+    for (i, &cell) in cells.iter().enumerate() {
+        let (row, col) = (i / CHUNK_COLS, i % CHUNK_COLS);
+        let r = Rect::from_min_size(
+            pos2(
+                rect.left() + col as f32 * (cell_w + gap),
+                rect.top() + row as f32 * (cell_h + gap),
+            ),
+            vec2(cell_w, cell_h),
+        );
+        let resp = ui.interact(r, ui.id().with(("chunk", i)), Sense::click());
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+        paint_chunk_cell(ui, r, cell);
+        let p = ui.painter();
+        if i == selected {
+            p.rect_stroke(
+                r.expand(2.5),
+                CornerRadius::same(5),
+                Stroke::new(2.0_f32, ui.visuals().text_color()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        resp.on_hover_text(format!("Chunk #{} · {}", i + 1, cell.word()));
+    }
+    clicked
+}
+
+/// Small legend swatch matching a chunk cell look.
+pub fn chunk_legend_item(ui: &mut Ui, cell: ChunkCell, label: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+    paint_chunk_cell(ui, r, cell);
+    ui.label(RichText::new(label).size(12.5).color(LIGHT_MUTED));
 }
 
 /// Chunk map grid rendered in the Progress window's "Chunks map" tab.
@@ -545,8 +491,8 @@ pub fn chunks_map_grid(ui: &mut Ui, cells: &[(usize, Option<Color32>)]) {
         return;
     }
 
-    let cell_size = 14.0;
-    let gap = 3.0;
+    let cell_size = 9.0;
+    let gap = 2.0;
     let avail = ui.available_width().max(120.0);
     let cols = ((avail / (cell_size + gap)).floor() as usize).max(1);
     let rows = cells.len().div_ceil(cols);
@@ -570,18 +516,77 @@ pub fn chunks_map_grid(ui: &mut Ui, cells: &[(usize, Option<Color32>)]) {
             let c = i % cols;
             let x = rect.left() + c as f32 * (cell_size + gap);
             let y = rect.top() + r as f32 * (cell_size + gap);
-            let cell = Rect::from_min_size(pos2(x, y), vec2(cell_size, cell_size));
-            painter.rect_filled(
-                cell,
-                CornerRadius::same(2),
+            // One triangle per chunk, colored by the network that downloaded it.
+            let pts = vec![
+                pos2(x + cell_size * 0.5, y),
+                pos2(x + cell_size, y + cell_size),
+                pos2(x, y + cell_size),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                pts,
                 maybe_color.unwrap_or(pending_col),
-            );
-            painter.rect_stroke(
-                cell,
-                CornerRadius::same(2),
                 stroke,
+            ));
+        }
+    }
+}
+
+/// Soft rose drop shadow shared by network cards and the downloads list.
+pub fn card_shadow() -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 4],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(190, 18, 60, 18),
+    }
+}
+
+/// One tile: a triangle split into three smaller triangles with hairline gaps.
+fn paint_tri_cluster(p: &egui::Painter, r: Rect, col: Color32) {
+    let apex = pos2(r.center().x, r.top());
+    let (bl, br) = (r.left_bottom(), r.right_bottom());
+    let mid = |a: Pos2, b: Pos2| pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let (ml, mr, mb) = (mid(apex, bl), mid(apex, br), mid(bl, br));
+    for tri in [[apex, ml, mr], [ml, bl, mb], [mr, mb, br]] {
+        let c = pos2(
+            (tri[0].x + tri[1].x + tri[2].x) / 3.0,
+            (tri[0].y + tri[1].y + tri[2].y) / 3.0,
+        );
+        let pts = tri.iter().map(|&q| c + (q - c) * 0.82).collect();
+        p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+    }
+}
+
+fn paint_chunk_cell(ui: &Ui, r: Rect, cell: ChunkCell) {
+    let p = ui.painter();
+    let radius = CornerRadius::same(3);
+    match cell {
+        ChunkCell::Verified(c) => {
+            p.rect_filled(r, radius, c);
+        }
+        ChunkCell::Downloading(frac, c) => {
+            p.rect_filled(r, radius, ui.visuals().window_fill);
+            // Always show a sliver so a just-started cell reads as in progress.
+            let w = r.width() * frac.clamp(0.2, 1.0);
+            p.rect_filled(Rect::from_min_size(r.min, vec2(w, r.height())), radius, c);
+            p.rect_stroke(r, radius, Stroke::new(1.2_f32, c), egui::StrokeKind::Inside);
+        }
+        ChunkCell::Queued => {
+            p.rect_filled(r, radius, crate::theme::LIGHT_ROW_SEL);
+            p.rect_stroke(
+                r,
+                radius,
+                Stroke::new(1.0_f32, crate::theme::CHUNK_QUEUED_BORDER),
                 egui::StrokeKind::Inside,
             );
+        }
+        ChunkCell::Waiting => {
+            let c = if ui.visuals().dark_mode {
+                Color32::from_rgb(64, 50, 60)
+            } else {
+                crate::theme::CHUNK_WAITING
+            };
+            p.rect_filled(r, radius, c);
         }
     }
 }

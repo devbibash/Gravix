@@ -4,15 +4,17 @@ use crate::format::{
     FileCategory,
 };
 use crate::i18n::Catalog;
-use crate::icons::{icon_label_button, paint_icon, IconKind};
+use crate::icons::{
+    icon_button, icon_label_button, paint_icon, text_icon_button, tinted_icon_button, IconKind,
+};
 use crate::state::{ProgressTab, SidebarFilter, SortOrder, StatusFilter, UiState};
 use crate::theme::{
     apply_theme, LayoutDir, ThemeMode, ACCENT_PRIMARY, LIGHT_MUTED, LIGHT_PILL_BG, LIGHT_ROW_SEL,
-    WARN_BG, WARN_TEXT,
+    SUCCESS_TEXT, WARN_BG, WARN_TEXT,
 };
 use crate::widgets::{
-    category_icon_box, chunks_map_grid, gravix_logo_mark, health_advisory, network_card,
-    pill_tick_progress_bar, pill_toggle, ProgressSegment,
+    category_icon_box, chunk_legend_item, chunk_strip, chunks_map_grid, gravix_logo_mark,
+    network_card, pill_tick_progress_bar, pill_toggle, ChunkCell, ProgressSegment, CHUNK_COLS,
 };
 use egui::{
     pos2, vec2, Align, Color32, Context, CornerRadius, Key, Layout, Margin, Modifiers, RichText,
@@ -49,6 +51,10 @@ pub struct GravixApp {
     last_spark_tick: Instant,
     /// Database data shown on screen, so it isn't re-read on every redraw.
     snapshot: DbSnapshot,
+    /// Watches for copied links (None if the OS clipboard can't be opened).
+    clipboard: Option<arboard::Clipboard>,
+    last_clip: Option<String>,
+    clip_checked: Instant,
 }
 
 /// What the screen shows from the database. It is re-read when the engine reports
@@ -57,8 +63,8 @@ pub struct GravixApp {
 struct DbSnapshot {
     downloads: Vec<DownloadRecord>,
     contributions: HashMap<DownloadId, Vec<NetworkContributionRecord>>,
-    /// Chunk progress file of the download open in the details window.
-    sidecar: Option<(DownloadId, Option<SidecarState>)>,
+    /// Chunk progress files of unfinished downloads (drawn as chunk strips).
+    sidecars: HashMap<DownloadId, SidecarState>,
     refreshed_at: Option<Instant>,
     dirty: bool,
 }
@@ -97,6 +103,9 @@ impl GravixApp {
             state,
             last_spark_tick: Instant::now(),
             snapshot: DbSnapshot::default(),
+            clipboard: arboard::Clipboard::new().ok(),
+            last_clip: None,
+            clip_checked: Instant::now(),
         };
         app.trigger_recheck_connections();
         {
@@ -298,8 +307,7 @@ impl GravixApp {
     }
 
     /// Re-read what the screen shows from the database, but only when something
-    /// changed (at most 4 times a second), every 2 seconds otherwise, or when a
-    /// different download's details window has just been opened.
+    /// changed (at most 4 times a second), every 2 seconds otherwise.
     fn refresh_snapshot(&mut self) {
         let age = self.snapshot.refreshed_at.map(|t| t.elapsed());
         let due = match age {
@@ -309,37 +317,31 @@ impl GravixApp {
                     || (self.snapshot.dirty && age >= Duration::from_millis(250))
             }
         };
-        let details_changed =
-            self.snapshot.sidecar.as_ref().map(|(id, _)| *id) != self.state.progress_window_id;
-        if !due && !details_changed {
+        if !due {
             return;
         }
 
-        if due {
-            self.snapshot.downloads = self.engine.list_downloads().unwrap_or_default();
-            self.snapshot.contributions = self
-                .snapshot
-                .downloads
-                .iter()
-                .map(|d| {
-                    (
-                        d.id,
-                        self.engine.network_contributions(d.id).unwrap_or_default(),
-                    )
-                })
-                .collect();
-            self.snapshot.refreshed_at = Some(Instant::now());
-            self.snapshot.dirty = false;
-        }
-        self.snapshot.sidecar = self.state.progress_window_id.map(|id| {
-            let sidecar = self
-                .snapshot
-                .downloads
-                .iter()
-                .find(|d| d.id == id)
-                .and_then(|d| SidecarState::load(d.sidecar_path()).ok());
-            (id, sidecar)
-        });
+        self.snapshot.downloads = self.engine.list_downloads().unwrap_or_default();
+        self.snapshot.contributions = self
+            .snapshot
+            .downloads
+            .iter()
+            .map(|d| {
+                (
+                    d.id,
+                    self.engine.network_contributions(d.id).unwrap_or_default(),
+                )
+            })
+            .collect();
+        self.snapshot.refreshed_at = Some(Instant::now());
+        self.snapshot.dirty = false;
+        self.snapshot.sidecars = self
+            .snapshot
+            .downloads
+            .iter()
+            .filter(|d| d.status != DownloadStatus::Completed)
+            .filter_map(|d| Some((d.id, SidecarState::load(d.sidecar_path()).ok()?)))
+            .collect();
     }
 
     fn contributions_for(&self, id: DownloadId) -> &[NetworkContributionRecord] {
@@ -355,8 +357,11 @@ impl GravixApp {
             self.close_top_dialog();
             return;
         }
-        // Typing in a field, or a removal waiting for confirmation: no shortcuts.
-        if ctx.wants_keyboard_input() || self.state.confirm_remove.is_some() {
+        // Typing in a field, or a dialog that uses Enter itself: no shortcuts.
+        if ctx.wants_keyboard_input()
+            || self.state.confirm_remove.is_some()
+            || self.state.add_dialog.open
+        {
             return;
         }
 
@@ -433,9 +438,39 @@ impl GravixApp {
         }
     }
 
+    /// Once a second: a newly copied link opens the Add dialog with it filled in.
+    /// What was on the clipboard at launch only pre-fills the dialog when opened.
+    fn watch_clipboard(&mut self, ctx: &Context) {
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if self.clip_checked.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.clip_checked = Instant::now();
+        let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) else {
+            return;
+        };
+        let text = text.trim().to_string();
+        if self.last_clip.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        let at_launch = self.last_clip.is_none();
+        self.last_clip = Some(text.clone());
+        if at_launch || !is_download_link(&text) || self.state.add_dialog.open {
+            return;
+        }
+        self.open_add_dialog();
+        self.state.add_dialog.url = text;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
     fn open_add_dialog(&mut self) {
         self.state.add_dialog.open = true;
         self.state.add_dialog.error = None;
+        if self.state.add_dialog.url.trim().is_empty() {
+            if let Some(link) = self.last_clip.as_ref().filter(|t| is_download_link(t)) {
+                self.state.add_dialog.url = link.clone();
+            }
+        }
         // Start from the networks that are switched on right now.
         self.state.add_dialog.selected_adapters = self
             .state
@@ -491,12 +526,12 @@ impl GravixApp {
         };
 
         ui.with_layout(dir_layout, |ui| {
-            // Brand mark + wordmark
             gravix_logo_mark(ui);
             ui.label(semibold_text("Gravix", 17.0));
-            ui.add_space(14.0);
+            // Line the actions up with the content column, past the sidebar.
+            let used = ui.min_rect().width();
+            ui.add_space((SIDEBAR_W + 6.0 - used).max(14.0));
 
-            // Primary solid indigo "+ Add link" button with vector icon
             if icon_label_button(
                 ui,
                 IconKind::Plus,
@@ -508,35 +543,40 @@ impl GravixApp {
                 self.open_add_dialog();
             }
 
-            ui.add_space(4.0);
-
-            // Resume also retries failed and expired downloads.
+            // Resume (also retries failed and expired), pause and remove, grouped.
             let sel = self.state.selected_ids();
-            ui.add_enabled_ui(!sel.is_empty(), |ui| {
-                if icon_label_button(ui, IconKind::Play, self.catalog.t("toolbar.resume"), None)
-                    .clicked()
-                {
-                    for &id in &sel {
-                        let _ = self.engine.start_or_resume(id);
-                    }
-                }
-                if icon_label_button(ui, IconKind::Pause, self.catalog.t("toolbar.pause"), None)
-                    .clicked()
-                {
-                    let eng = self.engine.clone();
-                    let ids = sel.clone();
-                    self.rt.spawn(async move {
-                        for id in ids {
-                            let _ = eng.pause(id).await;
+            egui::Frame::NONE
+                .stroke(ui.visuals().widgets.inactive.bg_stroke)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(4, 1))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.add_enabled_ui(!sel.is_empty(), |ui| {
+                        if icon_button(ui, IconKind::Play, self.catalog.t("toolbar.resume"))
+                            .clicked()
+                        {
+                            for &id in &sel {
+                                let _ = self.engine.start_or_resume(id);
+                            }
+                        }
+                        if icon_button(ui, IconKind::Pause, self.catalog.t("toolbar.pause"))
+                            .clicked()
+                        {
+                            let eng = self.engine.clone();
+                            let ids = sel.clone();
+                            self.rt.spawn(async move {
+                                for id in ids {
+                                    let _ = eng.pause(id).await;
+                                }
+                            });
+                        }
+                        if icon_button(ui, IconKind::Trash, self.catalog.t("toolbar.remove"))
+                            .clicked()
+                        {
+                            self.state.confirm_remove = Some((sel.clone(), false));
                         }
                     });
-                }
-                if icon_label_button(ui, IconKind::Trash, self.catalog.t("toolbar.remove"), None)
-                    .clicked()
-                {
-                    self.state.confirm_remove = Some((sel.clone(), false));
-                }
-            });
+                });
 
             if icon_label_button(
                 ui,
@@ -549,22 +589,43 @@ impl GravixApp {
                 self.open_schedule_dialog();
             }
 
-            // Right-aligned Security & Settings buttons
             let opp_layout = match self.state.layout_dir {
                 LayoutDir::Ltr => Layout::right_to_left(Align::Center),
                 LayoutDir::Rtl => Layout::left_to_right(Align::Center),
             };
             ui.with_layout(opp_layout, |ui| {
-                if icon_label_button(
-                    ui,
-                    IconKind::Sliders,
-                    self.catalog.t("toolbar.settings"),
-                    None,
-                )
-                .clicked()
-                {
-                    self.state.settings_open = true;
-                }
+                egui::Frame::NONE
+                    .stroke(ui.visuals().widgets.inactive.bg_stroke)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(1))
+                    .show(ui, |ui| {
+                        if icon_button(ui, IconKind::Sliders, self.catalog.t("toolbar.settings"))
+                            .clicked()
+                        {
+                            self.state.settings_open = true;
+                        }
+                    });
+
+                // Search box: magnifier painted inside a bordered field.
+                let search_w = (ui.available_width() - 16.0).clamp(140.0, 300.0);
+                egui::Frame::NONE
+                    .fill(ui.visuals().window_fill)
+                    .stroke(ui.visuals().widgets.inactive.bg_stroke)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(search_w);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            paint_icon(ui.painter(), r, IconKind::Search, LIGHT_MUTED);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.state.search)
+                                    .hint_text("Search downloads")
+                                    .frame(false)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    });
             });
         });
     }
@@ -604,8 +665,8 @@ impl GravixApp {
 
         ui.add_space(10.0);
         ui.label(
-            RichText::new(self.catalog.t("sidebar.status"))
-                .small()
+            RichText::new(self.catalog.t("sidebar.status").to_uppercase())
+                .size(11.5)
                 .color(LIGHT_MUTED),
         );
         ui.add_space(4.0);
@@ -637,15 +698,20 @@ impl GravixApp {
             ),
         ] {
             let selected = self.state.filter == SidebarFilter::Status(filter);
-            if sidebar_nav_row(ui, icon, self.catalog.t(key), count, selected) {
+            let icon_col = if selected {
+                ACCENT_PRIMARY
+            } else {
+                ui.visuals().text_color()
+            };
+            if sidebar_nav_row(ui, icon, icon_col, self.catalog.t(key), count, selected) {
                 self.state.filter = SidebarFilter::Status(filter);
             }
         }
 
         ui.add_space(16.0);
         ui.label(
-            RichText::new(self.catalog.t("sidebar.types"))
-                .small()
+            RichText::new(self.catalog.t("sidebar.types").to_uppercase())
+                .size(11.5)
                 .color(LIGHT_MUTED),
         );
         ui.add_space(4.0);
@@ -673,28 +739,29 @@ impl GravixApp {
             ),
         ] {
             let selected = self.state.filter == SidebarFilter::Type(cat);
-            if sidebar_nav_row(ui, icon, self.catalog.t(key), count_cat(cat), selected) {
+            if sidebar_nav_row(
+                ui,
+                icon,
+                ACCENT_PRIMARY,
+                self.catalog.t(key),
+                count_cat(cat),
+                selected,
+            ) {
                 self.state.filter = SidebarFilter::Type(cat);
             }
         }
 
-        // Bottom-pinned "Data allowance today" card matching the mockup.
-        // The card gets an explicit rect and a top-down child layout: drawing it
-        // straight into a bottom-up layout would stack its rows upside down.
-        let allowances: Vec<DataAllowanceRecord> = self
+        // Bottom-pinned "Data today" card. It gets an explicit rect and a top-down
+        // child layout: drawing straight into a bottom-up layout would flip its rows.
+        let daily: Vec<DataAllowanceRecord> = self
             .engine
             .list_allowances()
             .into_iter()
-            .filter(|a| a.limit_bytes > 0)
+            .filter(|a| a.limit_bytes > 0 && a.period == AllowancePeriod::Daily)
             .collect();
-        let shown = allowances.len().min(3);
-        let card_h = 14.0 * 2.0
-            + 24.0
-            + if shown == 0 {
-                18.0
-            } else {
-                shown as f32 * 40.0
-            };
+        let used: u64 = daily.iter().map(|a| a.used_bytes).sum();
+        let limit: u64 = daily.iter().map(|a| a.limit_bytes).sum();
+        let card_h = 92.0;
         let bottom_margin = 6.0;
         let avail = ui.available_rect_before_wrap();
         if avail.height() >= card_h + bottom_margin {
@@ -716,72 +783,55 @@ impl GravixApp {
                     .layout(Layout::top_down(Align::Min)),
             );
             let ui = &mut card_ui;
-            {
-                ui.label(semibold_text("Data allowance today", 13.5));
-                ui.add_space(6.0);
-
-                if allowances.is_empty() {
-                    ui.label(
-                        RichText::new("No daily limits set")
-                            .small()
-                            .color(LIGHT_MUTED),
-                    );
-                } else {
-                    for a in allowances.iter().take(3) {
-                        let name = self.state.adapter_name(&a.adapter_id);
-                        let color = self.state.adapter_color(&a.adapter_id);
-                        let frac = (a.used_bytes as f32 / a.limit_bytes as f32).clamp(0.0, 1.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(name).size(12.5));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} of {}",
-                                        format_bytes(a.used_bytes),
-                                        format_bytes(a.limit_bytes)
-                                    ))
-                                    .size(12.5)
-                                    .color(LIGHT_MUTED),
-                                );
-                            });
-                        });
-                        ui.add_space(4.0);
-                        let (r, _) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            r,
-                            CornerRadius::same(2),
-                            ui.visuals().faint_bg_color,
-                        );
-                        if frac > 0.0 {
-                            let fill = egui::Rect::from_min_max(
-                                r.min,
-                                pos2(r.left() + r.width() * frac, r.bottom()),
-                            );
-                            ui.painter().rect_filled(fill, CornerRadius::same(2), color);
-                        }
-                        ui.add_space(10.0);
-                    }
-                }
+            ui.horizontal(|ui| {
+                ui.label(semibold_text("Data today", 13.5));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let right = if limit > 0 {
+                        format!("{} left", format_bytes(limit.saturating_sub(used)))
+                    } else {
+                        "Unlimited".to_string()
+                    };
+                    ui.label(RichText::new(right).size(12.5).color(LIGHT_MUTED));
+                });
+            });
+            ui.add_space(8.0);
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(3), crate::theme::CHUNK_WAITING);
+            if limit > 0 && used > 0 {
+                let frac = (used as f32 / limit as f32).clamp(0.0, 1.0);
+                let fill =
+                    egui::Rect::from_min_max(r.min, pos2(r.left() + r.width() * frac, r.bottom()));
+                ui.painter()
+                    .rect_filled(fill, CornerRadius::same(3), ACCENT_PRIMARY);
             }
+            ui.add_space(8.0);
+            let note = if limit > 0 {
+                format!(
+                    "{} used · {} daily limit",
+                    format_bytes(used),
+                    format_bytes(limit)
+                )
+            } else {
+                "No daily limit set".to_string()
+            };
+            ui.label(RichText::new(note).size(12.0).color(LIGHT_MUTED));
         }
     }
 
     fn render_network_cards(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(semibold_text(self.catalog.t("networks.heading"), 17.5));
-                ui.label(
-                    RichText::new(
-                        "Every connection gets its own streams. Speeds shown are measured, not estimated.",
-                    )
-                    .small()
+            ui.label(semibold_text(self.catalog.t("networks.heading"), 17.5));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Each connection gets its own streams · speeds are measured")
+                    .size(13.0)
                     .color(LIGHT_MUTED),
-                );
-            });
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_label_button(ui, IconKind::Refresh, "Re-check connections", None).clicked()
+                if text_icon_button(ui, IconKind::Refresh, "Re-check")
+                    .on_hover_text("Re-check connections")
+                    .clicked()
                 {
                     self.trigger_recheck_connections();
                 }
@@ -821,16 +871,10 @@ impl GravixApp {
         }
 
         let mut toggle_events = Vec::new();
-        // Cards share the row width equally (like the mockup); below the minimum
-        // width they keep their size and the row scrolls horizontally.
+        // Compact fixed-size cards in one row; the row scrolls when they don't fit.
         let gap = 14.0;
-        let n = visible.len() as f32;
-        // Capped so one or two networks don't stretch into banner-wide cards.
-        let card_w = ((ui.available_width() - gap * (n - 1.0)) / n).clamp(232.0, 380.0);
-        let any_advice = visible
-            .iter()
-            .any(|&i| health_advisory(self.state.adapters[i].info.health).is_some());
-        let card_h = if any_advice { 222.0 } else { 186.0 };
+        let card_w = 440.0;
+        let card_h = 80.0;
 
         ScrollArea::horizontal()
             .id_salt("network_cards_scroll")
@@ -848,11 +892,9 @@ impl GravixApp {
                             vec2(card_w, card_h),
                             &card.info.id,
                             &card.custom_name,
-                            card.info.kind,
                             card.color,
                             card.info.health,
                             card.live_speed_bps,
-                            card.peak_speed_bps,
                             &hist,
                             card.rtt_ms,
                             errors,
@@ -895,28 +937,22 @@ impl GravixApp {
         };
 
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(semibold_text(section_title, 17.5));
-                let noun = if downloads.len() == 1 {
-                    "download"
-                } else {
-                    "downloads"
-                };
-                ui.label(
-                    RichText::new(format!("{} {noun}", downloads.len()))
-                        .small()
-                        .color(LIGHT_MUTED),
-                );
-            });
+            ui.label(semibold_text(section_title, 17.5));
+            ui.add_space(4.0);
+            let noun = if downloads.len() == 1 {
+                "download"
+            } else {
+                "downloads"
+            };
+            ui.label(
+                RichText::new(format!("{} {noun}", downloads.len()))
+                    .size(13.0)
+                    .color(LIGHT_MUTED),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_label_button(
-                    ui,
-                    IconKind::SortArrows,
-                    self.state.sort_order.label(),
-                    None,
-                )
-                .clicked()
+                if text_icon_button(ui, IconKind::SortArrows, self.state.sort_order.label())
+                    .on_hover_text("Change sort order")
+                    .clicked()
                 {
                     self.state.sort_order = self.state.sort_order.next();
                 }
@@ -949,30 +985,119 @@ impl GravixApp {
             return;
         }
 
-        let outer_frame = egui::Frame::NONE
-            .fill(ui.visuals().window_fill)
-            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(0));
-
-        outer_frame.show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("downloads_list_scroll")
-                .show(ui, |ui| {
-                    for (idx, d) in downloads.iter().enumerate() {
-                        if idx > 0 {
-                            ui.separator();
-                        }
-                        self.render_download_row(ui, d);
-                    }
+        ScrollArea::vertical()
+            .id_salt("downloads_list_scroll")
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 12.0;
+                for d in downloads {
+                    self.render_download_row(ui, d);
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    chunk_legend_item(ui, ChunkCell::Verified(ACCENT_PRIMARY), "Verified");
+                    ui.add_space(8.0);
+                    chunk_legend_item(
+                        ui,
+                        ChunkCell::Downloading(0.5, ACCENT_PRIMARY),
+                        "Downloading",
+                    );
+                    ui.add_space(8.0);
+                    chunk_legend_item(ui, ChunkCell::Queued, "Queued");
+                    ui.add_space(8.0);
+                    chunk_legend_item(ui, ChunkCell::Waiting, "Waiting");
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("Click a chunk to see its details")
+                            .size(12.5)
+                            .color(LIGHT_MUTED),
+                    );
                 });
-        });
+            });
+    }
+
+    /// Color of the network that carried most of a download (brand red if none yet).
+    fn primary_color(&self, d: &DownloadRecord) -> Color32 {
+        self.contributions_for(d.id)
+            .iter()
+            .max_by_key(|c| c.bytes_downloaded)
+            .map(|c| self.state.adapter_color(&c.adapter_id))
+            .unwrap_or(ACCENT_PRIMARY)
+    }
+
+    /// The download split into CHUNK_COLS * 2 equal cells: state, bytes written, cell size.
+    fn chunk_cells(&self, d: &DownloadRecord) -> Vec<(ChunkCell, u64, u64)> {
+        const CELLS: u64 = (CHUNK_COLS * 2) as u64;
+        let primary = self.primary_color(d);
+        let total = d.total_size.unwrap_or(0);
+        if total == 0 {
+            let cell = if d.status == DownloadStatus::Completed {
+                ChunkCell::Verified(primary)
+            } else {
+                ChunkCell::Waiting
+            };
+            return vec![(cell, 0, 0); CELLS as usize];
+        }
+        let sidecar = self.snapshot.sidecars.get(&d.id);
+        let mut queued_left = if matches!(
+            d.status,
+            DownloadStatus::Downloading | DownloadStatus::Probing
+        ) {
+            8
+        } else {
+            0
+        };
+        (0..CELLS)
+            .map(|i| {
+                let start = total * i / CELLS;
+                let end = total * (i + 1) / CELLS; // exclusive
+                let len = end - start;
+                let (covered, color) = if d.status == DownloadStatus::Completed {
+                    (len, primary)
+                } else if let Some(sc) = sidecar {
+                    // Bytes from each network inside this cell; the biggest one colors it.
+                    let mut by_net: Vec<(&str, u64)> = Vec::new();
+                    for s in &sc.completed_spans {
+                        let lo = s.start.max(start);
+                        let hi = (s.end_inclusive + 1).min(end);
+                        if hi > lo {
+                            match by_net.iter_mut().find(|(a, _)| *a == s.adapter_id) {
+                                Some(e) => e.1 += hi - lo,
+                                None => by_net.push((&s.adapter_id, hi - lo)),
+                            }
+                        }
+                    }
+                    let covered = by_net.iter().map(|e| e.1).sum::<u64>().min(len);
+                    let color = by_net
+                        .iter()
+                        .max_by_key(|e| e.1)
+                        .map(|e| self.state.adapter_color(e.0))
+                        .unwrap_or(primary);
+                    (covered, color)
+                } else {
+                    (d.downloaded_bytes.saturating_sub(start).min(len), primary)
+                };
+                let cell = if len > 0 && covered >= len {
+                    ChunkCell::Verified(color)
+                } else if covered > 0 {
+                    ChunkCell::Downloading(covered as f32 / len as f32, color)
+                } else if queued_left > 0 {
+                    queued_left -= 1;
+                    ChunkCell::Queued
+                } else {
+                    ChunkCell::Waiting
+                };
+                (cell, covered, len)
+            })
+            .collect()
     }
 
     fn render_download_row(&mut self, ui: &mut Ui, d: &DownloadRecord) {
         let is_selected =
             self.state.selected_download == Some(d.id) || self.state.checked.contains(&d.id);
-        let is_active = d.status == DownloadStatus::Downloading;
+        let is_active = matches!(
+            d.status,
+            DownloadStatus::Downloading | DownloadStatus::Probing
+        );
         let speed = self.state.live_speeds.get(&d.id).copied().unwrap_or(0);
         let pct = match d.total_size {
             Some(t) if t > 0 => (d.downloaded_bytes as f32 / t as f32).clamp(0.0, 1.0),
@@ -981,42 +1106,75 @@ impl GravixApp {
         };
 
         let contribs = self.contributions_for(d.id).to_vec();
-        let denom = d.total_size.unwrap_or(d.downloaded_bytes).max(1) as f32;
-        let segments: Vec<ProgressSegment> = contribs
-            .iter()
-            .filter(|c| c.bytes_downloaded > 0)
-            .map(|c| ProgressSegment {
-                adapter_name: self.state.adapter_name(&c.adapter_id),
-                color: self.state.adapter_color(&c.adapter_id),
-                fraction: (c.bytes_downloaded as f32 / denom).clamp(0.0, 1.0),
-            })
-            .collect();
-
         let rejected_adapters: Vec<String> = contribs
             .iter()
             .filter(|c| c.status_note.as_deref() == Some(HOST_REJECTED_NOTE))
             .map(|c| self.state.adapter_name(&c.adapter_id))
             .collect();
-
-        let row_bg = if is_selected {
-            if ui.visuals().dark_mode {
-                ui.visuals().selection.bg_fill
-            } else {
-                LIGHT_ROW_SEL
-            }
+        // Networks named on the card: those that carried it, else the ones switched on.
+        let carried: Vec<&NetworkContributionRecord> =
+            contribs.iter().filter(|c| c.bytes_downloaded > 0).collect();
+        let nets: Vec<(String, Color32)> = if carried.is_empty() {
+            self.state
+                .adapters
+                .iter()
+                .filter(|a| a.enabled && a.info.health.is_schedulable())
+                .map(|a| (a.custom_name.clone(), a.color))
+                .collect()
         } else {
-            Color32::TRANSPARENT
+            carried
+                .iter()
+                .map(|c| {
+                    (
+                        if self
+                            .state
+                            .adapters
+                            .iter()
+                            .any(|a| a.info.id == c.adapter_id)
+                        {
+                            self.state.adapter_name(&c.adapter_id)
+                        } else {
+                            "Earlier network".to_string()
+                        },
+                        self.state.adapter_color(&c.adapter_id),
+                    )
+                })
+                .collect()
         };
 
-        let row_frame = egui::Frame::NONE
-            .fill(row_bg)
-            .inner_margin(Margin::symmetric(16, 12));
+        let cells = self.chunk_cells(d);
+        let selected_chunk = self
+            .state
+            .selected_chunk
+            .get(&d.id)
+            .copied()
+            .unwrap_or_else(|| {
+                cells
+                    .iter()
+                    .position(|c| !matches!(c.0, ChunkCell::Verified(_)))
+                    .unwrap_or(0)
+            })
+            .min(cells.len().saturating_sub(1));
 
-        // Register the row's click area *before* its contents so the buttons inside
-        // (the "more" menu) sit on top and receive their own clicks. The row height
-        // isn't known yet, so reuse last frame's measurement.
+        let border = if is_selected {
+            Stroke::new(1.0_f32, ACCENT_PRIMARY)
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        };
+        let card_frame = egui::Frame::NONE
+            .fill(ui.visuals().window_fill)
+            .stroke(border)
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(16, 14));
+
+        // Register the card's click area *before* its contents so the buttons and
+        // chunk cells inside sit on top and get their own clicks. The height isn't
+        // known yet, so reuse last frame's measurement.
         let row_id = ui.id().with(("download_row", d.id));
-        let row_h = ui.ctx().data(|m| m.get_temp::<f32>(row_id)).unwrap_or(70.0);
+        let row_h = ui
+            .ctx()
+            .data(|m| m.get_temp::<f32>(row_id))
+            .unwrap_or(160.0);
         let row_rect =
             egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h));
         let resp = ui.interact(row_rect, row_id, Sense::click());
@@ -1026,211 +1184,249 @@ impl GravixApp {
             self.render_row_context_menu(ui, d);
         });
 
-        let row_resp = row_frame
+        let mut picked_chunk = None;
+        let card_resp = card_frame
             .show(ui, |ui| {
-                let total_w = ui.available_width();
-                let left_w = (total_w * 0.30).clamp(190.0, 310.0);
-                let right_w = 136.0;
-                let mid_w = (total_w - left_w - right_w - 28.0).max(160.0);
-
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
-                    // Left column: file category icon + filename + host & adapter dots
+                    category_icon_box(ui, classify_filename(&d.filename));
+                    ui.add_space(6.0);
+                    let title_w = (ui.available_width() - 560.0).max(160.0);
                     ui.allocate_ui_with_layout(
-                        vec2(left_w, 46.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            // Fixed column width so every row's columns line up.
-                            ui.set_min_width(left_w);
-                            ui.set_max_width(left_w);
-                            category_icon_box(ui, classify_filename(&d.filename));
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add(
-                                    egui::Label::new(semibold_text(&d.filename, 13.8)).truncate(),
-                                );
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    ui.label(
-                                        RichText::new(extract_host(&d.url))
-                                            .small()
-                                            .color(LIGHT_MUTED),
-                                    );
-                                    for seg in segments.iter().take(3) {
-                                        let (r, _) =
-                                            ui.allocate_exact_size(vec2(6.0, 12.0), Sense::hover());
-                                        ui.painter()
-                                            .circle_filled(r.center(), 2.8_f32, seg.color);
-                                        ui.label(
-                                            RichText::new(&seg.adapter_name)
-                                                .small()
-                                                .color(LIGHT_MUTED),
-                                        );
-                                    }
-                                    if self.engine.is_pq_tls_negotiated(d.id) {
-                                        ui.label(
-                                            RichText::new("PQ-TLS")
-                                                .size(10.0)
-                                                .color(Color32::from_rgb(15, 157, 138)),
-                                        )
-                                        .on_hover_text(
-                                            "Protected by Post-Quantum Hybrid TLS 1.3 (X25519MLKEM768)",
-                                        );
-                                    } else if d.filename.ends_with(".gxenc") {
-                                        ui.label(
-                                            RichText::new("PQ-Encrypted")
-                                                .size(10.0)
-                                                .color(ACCENT_PRIMARY),
-                                        )
-                                        .on_hover_text(
-                                            "Encrypted at rest with X25519 + ML-KEM-768 + ChaCha20-Poly1305",
-                                        );
-                                    }
-                                });
-                            });
-                        },
-                    );
-
-                    ui.add_space(8.0);
-
-                    // Middle column: percent + size + pill-tick progress bar + host-rejection pill
-                    ui.allocate_ui_with_layout(
-                        vec2(mid_w, 46.0),
+                        vec2(title_w, 38.0),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            ui.set_min_width(mid_w);
-                            ui.set_max_width(mid_w);
+                            ui.set_width(title_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(egui::Label::new(semibold_text(&d.filename, 14.0)).truncate());
                             ui.horizontal(|ui| {
-                                ui.label(semibold_text(format!("{:.0}%", pct * 100.0), 13.5));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let total_str = d
-                                        .total_size
-                                        .map(format_bytes)
-                                        .unwrap_or_else(|| "?".to_string());
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} of {}",
-                                            format_bytes(d.downloaded_bytes),
-                                            total_str
-                                        ))
-                                        .small()
-                                        .color(LIGHT_MUTED),
-                                    );
-                                });
-                            });
-
-                            ui.add_space(3.0);
-                            pill_tick_progress_bar(ui, pct, &segments, is_active, &d.filename);
-
-                            if !rejected_adapters.is_empty() {
-                                ui.add_space(5.0);
-                                let badge = egui::Frame::NONE
-                                    .fill(WARN_BG)
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(8, 3));
-                                badge.show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.horizontal(|ui| {
-                                    let (ir, _) =
-                                        ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                                    let st = Stroke::new(1.3_f32, WARN_TEXT);
-                                    ui.painter().circle_stroke(ir.center(), 5.5_f32, st);
-                                    ui.painter().line_segment(
-                                        [
-                                            pos2(ir.center().x, ir.center().y - 0.5),
-                                            pos2(ir.center().x, ir.center().y + 3.0),
-                                        ],
-                                        st,
-                                    );
-                                    ui.painter().circle_filled(
-                                        pos2(ir.center().x, ir.center().y - 2.8),
-                                        0.9_f32,
-                                        WARN_TEXT,
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} is not accepted by this host",
-                                            rejected_adapters.join(", ")
-                                        ))
-                                        .small()
-                                        .color(WARN_TEXT),
-                                    );
-                                    });
-                                });
-                            } else if let Some(err) = &d.error_message {
-                                ui.add_space(4.0);
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let mut sub = extract_host(&d.url);
+                                if d.status == DownloadStatus::Queued {
+                                    sub.push_str(" · waiting for a free stream");
+                                } else {
+                                    for (name, _) in &nets {
+                                        sub.push_str(" · ");
+                                        sub.push_str(name);
+                                    }
+                                }
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(err)
-                                            .small()
-                                            .color(Color32::from_rgb(220, 38, 38)),
+                                        RichText::new(sub).size(12.5).color(LIGHT_MUTED),
                                     )
                                     .truncate(),
                                 );
-                            }
-                        },
-                    );
-
-                    ui.add_space(8.0);
-
-                    // Right column: speed + ETA + context menu button
-                    ui.allocate_ui_with_layout(
-                        vec2(right_w, 46.0),
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            // Frameless "more" button; the dots are painted because the
-                            // UI fonts don't include the U+22EF glyph.
-                            // Unique id scope: egui gives sibling child layouts the
-                            // same id, which made this button's id collide with a
-                            // widget in the middle column and swallowed its clicks.
-                            let more = ui
-                                .push_id(("row_more", d.id), |ui| {
-                                    let v = &mut ui.style_mut().visuals.widgets;
-                                    v.inactive.bg_stroke = Stroke::NONE;
-                                    v.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                                    v.inactive.bg_fill = Color32::TRANSPARENT;
-                                    v.hovered.bg_stroke = Stroke::NONE;
-                                    v.open.bg_stroke = Stroke::NONE;
-                                    ui.menu_button("     ", |ui| {
-                                        self.render_row_context_menu(ui, d);
-                                    })
-                                })
-                                .inner;
-                            let c = more.response.rect.center();
-                            for dx in [-5.0_f32, 0.0, 5.0] {
-                                ui.painter().circle_filled(
-                                    pos2(c.x + dx, c.y),
-                                    1.6_f32,
-                                    ui.visuals().text_color(),
-                                );
-                            }
-                            more.response.on_hover_text("More actions");
-
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
-                                ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(semibold_text(format_speed(speed), 15.0));
+                                if self.engine.is_pq_tls_negotiated(d.id) {
                                     ui.label(
-                                        RichText::new(format_eta(
-                                            d.downloaded_bytes,
-                                            d.total_size,
-                                            speed,
-                                        ))
-                                        .small()
-                                        .color(LIGHT_MUTED),
+                                        RichText::new("PQ-TLS")
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(15, 157, 138)),
+                                    )
+                                    .on_hover_text(
+                                        "Protected by Post-Quantum Hybrid TLS 1.3 (X25519MLKEM768)",
                                     );
-                                });
+                                } else if d.filename.ends_with(".gxenc") {
+                                    ui.label(
+                                        RichText::new("PQ-Encrypted")
+                                            .size(10.0)
+                                            .color(ACCENT_PRIMARY),
+                                    )
+                                    .on_hover_text(
+                                        "Encrypted at rest with X25519 + ML-KEM-768 + ChaCha20-Poly1305",
+                                    );
+                                }
                             });
                         },
                     );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        // Frameless "more" button; the dots are painted because the
+                        // UI fonts don't include the U+22EF glyph. Unique id scope:
+                        // sibling child layouts otherwise share ids and swallow clicks.
+                        let more = ui
+                            .push_id(("row_more", d.id), |ui| {
+                                let v = &mut ui.style_mut().visuals.widgets;
+                                v.inactive.bg_stroke = Stroke::NONE;
+                                v.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                v.inactive.bg_fill = Color32::TRANSPARENT;
+                                v.hovered.bg_stroke = Stroke::NONE;
+                                v.open.bg_stroke = Stroke::NONE;
+                                ui.menu_button("     ", |ui| {
+                                    self.render_row_context_menu(ui, d);
+                                })
+                            })
+                            .inner;
+                        let c = more.response.rect.center();
+                        for dx in [-5.0_f32, 0.0, 5.0] {
+                            ui.painter().circle_filled(
+                                pos2(c.x + dx, c.y),
+                                1.6_f32,
+                                ui.visuals().text_color(),
+                            );
+                        }
+                        more.response.on_hover_text("More actions");
+
+                        ui.push_id(("row_actions", d.id), |ui| {
+                            if tinted_icon_button(ui, IconKind::Trash, "Remove").clicked() {
+                                self.state.confirm_remove = Some((vec![d.id], false));
+                            }
+                            if is_active {
+                                if tinted_icon_button(ui, IconKind::Pause, "Pause").clicked() {
+                                    let eng = self.engine.clone();
+                                    let id = d.id;
+                                    self.rt.spawn(async move {
+                                        let _ = eng.pause(id).await;
+                                    });
+                                }
+                            } else if d.status == DownloadStatus::Completed {
+                                if tinted_icon_button(ui, IconKind::Folder, "Show in folder")
+                                    .clicked()
+                                {
+                                    reveal_in_folder(&d.target_path());
+                                }
+                            } else if d.status != DownloadStatus::Verifying
+                                && tinted_icon_button(ui, IconKind::Play, "Resume").clicked()
+                            {
+                                let _ = self.engine.start_or_resume(d.id);
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        let (eta, spd) = if d.status == DownloadStatus::Downloading {
+                            (
+                                format_eta(d.downloaded_bytes, d.total_size, speed),
+                                format_speed(speed),
+                            )
+                        } else {
+                            ("—".to_string(), "—".to_string())
+                        };
+                        for (value, caption, w) in [(eta, "Time left", 70.0), (spd, "Speed", 84.0)]
+                        {
+                            ui.allocate_ui_with_layout(
+                                vec2(w, 38.0),
+                                Layout::top_down(Align::Max),
+                                |ui| {
+                                    ui.set_width(w);
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(semibold_text(value, 14.5));
+                                    ui.label(RichText::new(caption).size(12.0).color(LIGHT_MUTED));
+                                },
+                            );
+                        }
+
+                        ui.add_space(14.0);
+                        let (word, word_col) = status_word(d.status, ui.visuals().text_color());
+                        let size = match d.total_size {
+                            Some(t) if d.downloaded_bytes > 0 && d.downloaded_bytes < t => {
+                                format!("{} of {}", format_bytes(d.downloaded_bytes), format_bytes(t))
+                            }
+                            Some(t) => format_bytes(t),
+                            None if d.downloaded_bytes > 0 => format_bytes(d.downloaded_bytes),
+                            None => String::new(),
+                        };
+                        let mut detail = format!("· {:.0}%", pct * 100.0);
+                        if !size.is_empty() {
+                            detail.push_str(" · ");
+                            detail.push_str(&size);
+                        }
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(RichText::new(detail).size(13.0).color(LIGHT_MUTED));
+                            ui.add_space(4.0);
+                            ui.label(semibold_text(word, 13.0).color(word_col));
+                        });
+                    });
                 });
+
+                if !rejected_adapters.is_empty() {
+                    ui.add_space(8.0);
+                    egui::Frame::NONE
+                        .fill(WARN_BG)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} is not accepted by this host",
+                                    rejected_adapters.join(", ")
+                                ))
+                                .small()
+                                .color(WARN_TEXT),
+                            );
+                        });
+                } else if let Some(err) = &d.error_message {
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(err)
+                                .small()
+                                .color(Color32::from_rgb(220, 38, 38)),
+                        )
+                        .truncate(),
+                    );
+                }
+
+                ui.add_space(12.0);
+                // Inset chunk panel: networks on the left, the picked chunk on the right.
+                egui::Frame::NONE
+                    .fill(ui.visuals().panel_fill)
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let mono = egui::FontId::monospace(12.5);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (name, color) in &nets {
+                                let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                                ui.painter().circle_filled(r.center(), 3.5_f32, *color);
+                                ui.label(RichText::new(name).font(mono.clone()));
+                                ui.add_space(8.0);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(&(cell, covered, len)) = cells.get(selected_chunk) {
+                                    let mb = |b: u64| b as f64 / 1_048_576.0;
+                                    let text = if len == 0 {
+                                        format!(
+                                            "Chunk #{} · size not known yet · {}",
+                                            selected_chunk + 1,
+                                            cell.word()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Chunk #{} · {:.1} MB verified / {:.1} MB · {}",
+                                            selected_chunk + 1,
+                                            mb(covered),
+                                            mb(len),
+                                            cell.word()
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(text)
+                                        .font(mono.clone())
+                                        .color(LIGHT_MUTED),
+                                    );
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        let only_cells: Vec<ChunkCell> = cells.iter().map(|c| c.0).collect();
+                        ui.push_id(("chunks", d.id), |ui| {
+                            picked_chunk = chunk_strip(ui, &only_cells, selected_chunk);
+                        });
+                    });
             })
             .response;
-        let measured_h = row_resp.rect.height();
-        ui.ctx().data_mut(|m| m.insert_temp(row_id, measured_h));
+        ui.ctx()
+            .data_mut(|m| m.insert_temp(row_id, card_resp.rect.height()));
 
-        if resp.clicked() {
+        if let Some(i) = picked_chunk {
+            self.state.selected_chunk.insert(d.id, i);
+            self.state.selected_download = Some(d.id);
+        } else if resp.clicked() {
             if ui.input(|i| i.modifiers.command) {
                 // Ctrl/Cmd+click toggles a row in the bulk selection.
                 if !self.state.checked.remove(&d.id) {
@@ -1291,31 +1487,33 @@ impl GravixApp {
             .filter(|a| a.enabled && a.info.health.is_schedulable())
             .count();
         let total_nets = self.state.displayable_adapter_indices().len();
+        let muted = |s: &str| RichText::new(s).size(12.5).color(LIGHT_MUTED);
+        let strong = |s: String| semibold_text(s, 12.5);
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Total speed").small().color(LIGHT_MUTED));
-            ui.label(RichText::new(format_speed(total_speed)).small().strong());
-            ui.label(RichText::new("measured").small().color(LIGHT_MUTED));
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(muted("Total"));
+            ui.label(strong(format_speed(total_speed)));
+            ui.add_space(18.0);
+            ui.label(muted("Networks"));
+            ui.label(strong(format!("{active_nets} of {total_nets}")));
+            ui.add_space(18.0);
 
-            ui.add_space(12.0);
-            ui.label(RichText::new("Active networks").small().color(LIGHT_MUTED));
-            ui.label(
-                RichText::new(format!("{active_nets} of {total_nets}"))
-                    .small()
-                    .strong(),
-            );
-
-            ui.add_space(12.0);
             let mode_label = if self.state.slow_mode {
                 self.catalog.t("statusbar.mode.slow")
             } else {
                 self.catalog.t("statusbar.mode.normal")
             };
             let mode_btn =
-                egui::Button::new(RichText::new(format!("Speed mode  {mode_label}")).small())
-                    .fill(ui.visuals().faint_bg_color)
-                    .corner_radius(CornerRadius::same(12));
-            if ui.add(mode_btn).clicked() {
+                egui::Button::new(RichText::new(mode_label).size(12.5).color(ACCENT_PRIMARY))
+                    .fill(LIGHT_ROW_SEL)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6));
+            if ui
+                .add(mode_btn)
+                .on_hover_text("Switch between full speed and slow mode")
+                .clicked()
+            {
                 self.state.slow_mode = !self.state.slow_mode;
                 self.engine.set_slow_mode(
                     self.state.slow_mode,
@@ -1323,27 +1521,23 @@ impl GravixApp {
                 );
             }
 
-            ui.add_space(12.0);
+            ui.add_space(18.0);
             let remaining_str = match self.engine.remaining_allowance_today() {
                 Some(bytes) => format_bytes(bytes),
                 None => "Unlimited".to_string(),
             };
-            ui.label(RichText::new("Data left today").small().color(LIGHT_MUTED));
-            ui.label(RichText::new(remaining_str).small().strong());
+            ui.label(muted("Data left"));
+            ui.label(strong(remaining_str));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("Gravix {}", env!("CARGO_PKG_VERSION")))
-                        .small()
-                        .color(LIGHT_MUTED),
-                );
-                ui.add_space(10.0);
+                ui.label(muted(&format!("Gravix {}", env!("CARGO_PKG_VERSION"))));
+                ui.add_space(14.0);
                 if ui
                     .add(
                         egui::Button::new(
                             RichText::new(self.catalog.t("settings.report_problem"))
-                                .small()
-                                .color(LIGHT_MUTED),
+                                .size(12.5)
+                                .color(ACCENT_PRIMARY),
                         )
                         .frame(false),
                     )
@@ -1352,8 +1546,6 @@ impl GravixApp {
                     self.state.report_text = self.state.build_diagnostic_report();
                     self.state.report_dialog_open = true;
                 }
-                let (flag_r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                paint_icon(ui.painter(), flag_r, IconKind::Flag, LIGHT_MUTED);
             });
         });
     }
@@ -1501,6 +1693,21 @@ impl GravixApp {
                     }
                     ProgressTab::ChunksMap => {
                         let cells = self.build_chunks_map(&d);
+                        // Key: which color is which network.
+                        ui.horizontal_wrapped(|ui| {
+                            for c in self.contributions_for(id).to_vec() {
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                                ui.painter().circle_filled(
+                                    r.center(),
+                                    4.0_f32,
+                                    self.state.adapter_color(&c.adapter_id),
+                                );
+                                ui.label(self.state.adapter_name(&c.adapter_id));
+                                ui.add_space(8.0);
+                            }
+                        });
+                        ui.add_space(6.0);
                         ScrollArea::vertical().show(ui, |ui| {
                             chunks_map_grid(ui, &cells);
                         });
@@ -1552,10 +1759,7 @@ impl GravixApp {
         if total == 0 {
             return Vec::new();
         }
-        let sidecar = match &self.snapshot.sidecar {
-            Some((id, sc)) if *id == d.id => sc.as_ref(),
-            _ => None,
-        };
+        let sidecar = self.snapshot.sidecars.get(&d.id);
         if let Some(sc) = sidecar {
             let chunk_sz = sc.chunk_size.max(1);
             let count = total.div_ceil(chunk_sz) as usize;
@@ -1710,7 +1914,9 @@ impl GravixApp {
                         )
                         .fill(ACCENT_PRIMARY)
                         .stroke(Stroke::NONE);
-                        if ui.add_enabled(!submitting, start_btn).clicked() {
+                        let start_clicked = ui.add_enabled(!submitting, start_btn).clicked();
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        if !submitting && (start_clicked || enter) {
                             let dlg = &self.state.add_dialog;
                             let chosen: Vec<String> = usable_ids
                                 .iter()
@@ -2051,7 +2257,7 @@ impl GravixApp {
                             ));
                             ui.label(
                                 RichText::new(
-                                    "Aborts insecure scheme downgrades and strips Authorization/Cookie headers on cross-origin redirects.",
+                                    "Aborts insecure scheme downgrades and strips Authorization on cross-origin redirects. Browser cookies only go to the hosts they belong to.",
                                 )
                                 .small()
                                 .color(LIGHT_MUTED),
@@ -2321,7 +2527,59 @@ impl GravixApp {
     }
 }
 
-fn sidebar_nav_row(ui: &mut Ui, icon: IconKind, label: &str, count: usize, selected: bool) -> bool {
+/// A single http(s) or magnet link, as copied from a browser or chat.
+/// Sidebar width; the toolbar lines its actions up with the content column past it.
+const SIDEBAR_W: f32 = 210.0;
+
+/// Status word on a download card and its color.
+fn status_word(status: DownloadStatus, text: Color32) -> (&'static str, Color32) {
+    match status {
+        DownloadStatus::Downloading => ("Downloading", ACCENT_PRIMARY),
+        DownloadStatus::Completed => ("Done", SUCCESS_TEXT),
+        DownloadStatus::Paused => ("Paused", text),
+        DownloadStatus::Queued => ("Queued", text),
+        DownloadStatus::Probing => ("Connecting", text),
+        DownloadStatus::Verifying => ("Verifying", text),
+        DownloadStatus::Failed => ("Failed", Color32::from_rgb(220, 38, 38)),
+        DownloadStatus::Expired => ("Link expired", Color32::from_rgb(220, 38, 38)),
+    }
+}
+
+/// Open the system file manager with the finished file selected.
+fn reveal_in_folder(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn();
+    if let Err(e) = result {
+        tracing::warn!("could not open the download folder: {e}");
+    }
+}
+
+fn is_download_link(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("magnet:?"))
+        && text.len() > 10
+        && !text.chars().any(char::is_whitespace)
+}
+
+fn sidebar_nav_row(
+    ui: &mut Ui,
+    icon: IconKind,
+    icon_col: Color32,
+    label: &str,
+    count: usize,
+    selected: bool,
+) -> bool {
     let desired = vec2(ui.available_width(), 32.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
@@ -2352,7 +2610,7 @@ fn sidebar_nav_row(ui: &mut Ui, icon: IconKind, label: &str, count: usize, selec
             pos2(rect.left() + 17.0, rect.center().y),
             vec2(14.0, 14.0),
         );
-        paint_icon(ui.painter(), icon_rect, icon, text_col);
+        paint_icon(ui.painter(), icon_rect, icon, icon_col);
 
         let label_font = if selected {
             semibold_font(13.5)
@@ -2379,8 +2637,12 @@ fn sidebar_nav_row(ui: &mut Ui, icon: IconKind, label: &str, count: usize, selec
 
 impl eframe::App for GravixApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Engine calls from the UI (resume, retry) spawn tasks and need the runtime here.
+        let rt = self.rt.clone();
+        let _rt = rt.enter();
         apply_theme(ctx, self.state.theme);
         self.drain_events();
+        self.watch_clipboard(ctx);
         let _ = self
             .engine
             .tick_queues(chrono::Local::now(), Some(&OsShutdownHook));
@@ -2422,7 +2684,7 @@ impl eframe::App for GravixApp {
 
         egui::TopBottomPanel::top("top_toolbar")
             .frame(bar_frame)
-            .exact_height(54.0)
+            .exact_height(60.0)
             .show(ctx, |ui| {
                 self.render_toolbar(ui);
             });
@@ -2433,7 +2695,7 @@ impl eframe::App for GravixApp {
 
         egui::TopBottomPanel::bottom("bottom_status_bar")
             .frame(status_frame)
-            .exact_height(36.0)
+            .exact_height(38.0)
             .show(ctx, |ui| {
                 self.render_status_bar(ui);
             });
@@ -2446,13 +2708,13 @@ impl eframe::App for GravixApp {
             LayoutDir::Ltr => {
                 egui::SidePanel::left("sidebar_panel")
                     .frame(side_frame)
-                    .default_width(205.0)
+                    .exact_width(SIDEBAR_W)
                     .show(ctx, |ui| self.render_sidebar(ui, &all_downloads));
             }
             LayoutDir::Rtl => {
                 egui::SidePanel::right("sidebar_panel")
                     .frame(side_frame)
-                    .default_width(205.0)
+                    .exact_width(SIDEBAR_W)
                     .show(ctx, |ui| self.render_sidebar(ui, &all_downloads));
             }
         }
@@ -2473,5 +2735,22 @@ impl eframe::App for GravixApp {
         self.render_dialogs(ctx);
 
         ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_download_link;
+
+    #[test]
+    fn detects_only_single_download_links() {
+        assert!(is_download_link("https://example.com/file.zip"));
+        assert!(is_download_link("HTTP://example.com/a"));
+        assert!(is_download_link("magnet:?xt=urn:btih:abc"));
+        assert!(!is_download_link("see https://example.com/file.zip"));
+        assert!(!is_download_link("https://a.com/x https://b.com/y"));
+        assert!(!is_download_link("ftp://example.com/file"));
+        assert!(!is_download_link("hello world"));
+        assert!(!is_download_link("https://"));
     }
 }

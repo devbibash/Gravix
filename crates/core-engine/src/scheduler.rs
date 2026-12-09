@@ -421,21 +421,23 @@ impl ChunkScheduler {
         }
     }
 
-    /// Snapshot of currently in-flight bytes across active chunks (for live UI/CLI progress).
-    pub fn in_flight_bytes(&self) -> u64 {
+    /// In-flight bytes of active chunks, per network (for live UI/CLI progress). A raced
+    /// chunk counts once, for the lease furthest ahead.
+    pub fn in_flight_bytes_by_adapter(&self) -> HashMap<String, u64> {
         let g = self.inner.lock().expect("scheduler mutex poisoned");
-        let mut per_chunk: HashMap<ChunkId, u64> = HashMap::new();
-        for (cid, entry) in g.chunks.iter().enumerate() {
+        let mut per_adapter: HashMap<String, u64> = HashMap::new();
+        for entry in &g.chunks {
             if let ChunkState::InFlight { leases } = &entry.state {
-                let best = leases
+                if let Some(best) = leases
                     .iter()
-                    .map(|l| l.bytes_received.load(Ordering::Relaxed))
-                    .max()
-                    .unwrap_or(0);
-                per_chunk.insert(cid, best);
+                    .max_by_key(|l| l.bytes_received.load(Ordering::Relaxed))
+                {
+                    *per_adapter.entry(best.adapter_id.clone()).or_default() +=
+                        best.bytes_received.load(Ordering::Relaxed);
+                }
             }
         }
-        per_chunk.values().sum()
+        per_adapter
     }
 }
 
