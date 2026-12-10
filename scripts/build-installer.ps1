@@ -1,4 +1,5 @@
-# Builds release gravix-ui.exe (with embedded Windows icon) and packages target\release\Gravix-Setup.exe via NSIS.
+# Builds release gravix-ui.exe (with embedded Windows icon), packages target\release\Gravix-Setup.exe via NSIS,
+# and zips the browser extension as target\release\Gravix-Extension.zip.
 #
 # Code signing (optional): put your code-signing certificate in the Windows certificate store
 # (or plug in its USB token), then set its thumbprint before running this script:
@@ -46,5 +47,9 @@ if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
 $setup = Join-Path $root 'target\release\Gravix-Setup.exe'
 Invoke-Sign $setup
 
-Get-Item (Join-Path $root 'target\release\gravix-ui.exe'), $setup | Select-Object FullName, Length, LastWriteTime
+# Browser extension, zipped for the release page (users unzip it and load it unpacked).
+$extZip = Join-Path $root 'target\release\Gravix-Extension.zip'
+Compress-Archive -Path (Join-Path $root 'extension\*') -DestinationPath $extZip -Force
+
+Get-Item (Join-Path $root 'target\release\gravix-ui.exe'), $setup, $extZip | Select-Object FullName, Length, LastWriteTime
 Write-Host "SHA-256: $((Get-FileHash $setup -Algorithm SHA256).Hash)"

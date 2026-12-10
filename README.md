@@ -17,6 +17,7 @@
 
 <p align="center">
   Free and open source &middot; Windows 10 and 11 &middot;
+  <a href="https://github.com/devbibash/Gravix/releases/latest/download/Gravix-Extension.zip">Browser extension</a> &middot;
   <a href="https://github.com/devbibash/Gravix/releases">All releases</a>
 </p>
 
@@ -50,10 +51,12 @@ Most downloads use one connection on one network, so they crawl even when you ha
 
 ### Browser extension (optional)
 
-The extension sends your browser's downloads to Gravix. It's in the [`extension`](extension) folder of this project.
+The extension sends your browser's downloads to Gravix, still signed in to the site.
 
-- **Chrome, Edge or Brave:** go to `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick the `extension` folder.
-- **Firefox:** go to `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on** and pick `extension/manifest.json`. Then allow it access to all sites under the add-on's **Permissions**.
+1. [Download **Gravix-Extension.zip**](https://github.com/devbibash/Gravix/releases/latest/download/Gravix-Extension.zip) and unzip it into a folder you'll keep (for example `Documents\Gravix-Extension`).
+2. Load it in your browser:
+   - **Chrome, Edge or Brave:** go to `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick the unzipped folder.
+   - **Firefox:** go to `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on** and pick `manifest.json` in the unzipped folder. Then allow it access to all sites under the add-on's **Permissions**. Firefox removes temporary add-ons when it closes.
 
 Keep Gravix running while you browse. The extension only talks to Gravix on your own computer, never to the internet. If Gravix isn't open, downloads simply stay in the browser.
 
