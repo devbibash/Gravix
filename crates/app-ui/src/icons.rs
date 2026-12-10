@@ -26,7 +26,9 @@ pub enum IconKind {
     Search,
     Folder,
     Wifi,
-    Download,
+    WinMinimize,
+    WinMaximize,
+    WinClose,
 }
 
 pub fn paint_icon(p: &Painter, rect: Rect, kind: IconKind, color: Color32) {
@@ -308,6 +310,27 @@ pub fn paint_icon(p: &Painter, rect: Rect, kind: IconKind, color: Color32) {
             ];
             p.add(egui::Shape::line(tab, s));
         }
+        IconKind::WinMinimize => {
+            p.line_segment(
+                [pos2(c.x - r, c.y), pos2(c.x + r, c.y)],
+                Stroke::new(1.0_f32, color),
+            );
+        }
+        IconKind::WinMaximize => {
+            let sq = Rect::from_center_size(c, vec2(r * 1.7, r * 1.7));
+            p.rect_stroke(
+                sq,
+                CornerRadius::same(1),
+                Stroke::new(1.0_f32, color),
+                egui::StrokeKind::Inside,
+            );
+        }
+        IconKind::WinClose => {
+            let k = r * 0.85;
+            let s1 = Stroke::new(1.0_f32, color);
+            p.line_segment([pos2(c.x - k, c.y - k), pos2(c.x + k, c.y + k)], s1);
+            p.line_segment([pos2(c.x - k, c.y + k), pos2(c.x + k, c.y - k)], s1);
+        }
         IconKind::Wifi => {
             use std::f32::consts::PI;
             let base = pos2(c.x, c.y + r * 0.7);
@@ -322,26 +345,6 @@ pub fn paint_icon(p: &Painter, rect: Rect, kind: IconKind, color: Color32) {
                 p.add(egui::Shape::line(pts, s));
             }
             p.circle_filled(base, 1.4_f32, color);
-        }
-        IconKind::Download => {
-            p.line_segment([pos2(c.x, c.y - r), pos2(c.x, c.y + r * 0.35)], s);
-            p.add(egui::Shape::line(
-                vec![
-                    pos2(c.x - r * 0.5, c.y - r * 0.1),
-                    pos2(c.x, c.y + r * 0.4),
-                    pos2(c.x + r * 0.5, c.y - r * 0.1),
-                ],
-                s,
-            ));
-            p.add(egui::Shape::line(
-                vec![
-                    pos2(c.x - r, c.y + r * 0.4),
-                    pos2(c.x - r, c.y + r),
-                    pos2(c.x + r, c.y + r),
-                    pos2(c.x + r, c.y + r * 0.4),
-                ],
-                s,
-            ));
         }
     }
 }
@@ -443,6 +446,29 @@ pub fn icon_button(ui: &mut Ui, icon: IconKind, tooltip: &str) -> Response {
         paint_icon(ui.painter(), icon_rect, icon, crate::theme::ACCENT_PRIMARY);
     }
     resp.on_hover_text(tooltip)
+}
+
+/// Window caption button (minimize / maximize / close) in neutral text color;
+/// close turns red on hover like the native Windows button.
+pub fn caption_button(ui: &mut Ui, icon: IconKind, label: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 30.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if ui.is_rect_visible(rect) {
+        let close = icon == IconKind::WinClose;
+        let mut color = ui.visuals().text_color();
+        if resp.hovered() {
+            let fill = if close {
+                color = Color32::WHITE;
+                Color32::from_rgb(196, 43, 28)
+            } else {
+                ui.visuals().widgets.hovered.bg_fill
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+        }
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(12.0, 12.0));
+        paint_icon(ui.painter(), icon_rect, icon, color);
+    }
+    resp.on_hover_text(label)
 }
 
 /// Square button with a soft rose fill and a red icon (download card actions).

@@ -14,20 +14,29 @@ pub struct ProgressSegment {
     pub fraction: f32,
 }
 
-/// Brand mark: a crimson rounded square with a white download arrow.
+/// Brand mark: the Gravix mascot logo, decoded once and cached as a texture.
 pub fn gravix_logo_mark(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
+    let size = vec2(28.0, 28.0);
+    let id = egui::Id::new("gravix_logo_mark");
+    let ctx = ui.ctx().clone();
+    let tex = ctx
+        .data(|d| d.get_temp::<egui::TextureHandle>(id))
+        .or_else(|| {
+            let (rgba, w, h) =
+                crate::decode_png_rgba(include_bytes!("../../../assets/app-logo-ui.png"))?;
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            let t = ctx.load_texture("gravix_logo_mark", img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+            Some(t)
+        });
+    match tex {
+        Some(t) => {
+            ui.add(egui::Image::from_texture(&t).fit_to_exact_size(size));
+        }
+        None => {
+            ui.allocate_exact_size(size, Sense::hover());
+        }
     }
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(7), ACCENT_PRIMARY);
-    paint_icon(
-        ui.painter(),
-        Rect::from_center_size(rect.center(), vec2(14.0, 14.0)),
-        IconKind::Download,
-        Color32::WHITE,
-    );
 }
 
 /// Custom-painted iOS/modern pill toggle switch.

@@ -5,7 +5,8 @@ use crate::format::{
 };
 use crate::i18n::Catalog;
 use crate::icons::{
-    icon_button, icon_label_button, paint_icon, text_icon_button, tinted_icon_button, IconKind,
+    caption_button, icon_button, icon_label_button, paint_icon, text_icon_button,
+    tinted_icon_button, IconKind,
 };
 use crate::state::{ProgressTab, SidebarFilter, SortOrder, StatusFilter, UiState};
 use crate::theme::{
@@ -525,6 +526,21 @@ impl GravixApp {
             LayoutDir::Rtl => Layout::right_to_left(Align::Center),
         };
 
+        // Empty header space drags the window and double-click toggles maximize;
+        // registered first so the buttons added after it win the hit test.
+        let bar = ui.interact(
+            ui.max_rect(),
+            ui.id().with("title_drag"),
+            Sense::click_and_drag(),
+        );
+        let ctx = ui.ctx().clone();
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if bar.double_clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        } else if bar.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
         ui.with_layout(dir_layout, |ui| {
             gravix_logo_mark(ui);
             ui.label(semibold_text("Gravix", 17.0));
@@ -594,6 +610,28 @@ impl GravixApp {
                 LayoutDir::Rtl => Layout::left_to_right(Align::Center),
             };
             ui.with_layout(opp_layout, |ui| {
+                let gap = ui.spacing().item_spacing.x;
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let caption = [
+                    (IconKind::WinClose, "Close", egui::ViewportCommand::Close),
+                    (
+                        IconKind::WinMaximize,
+                        if maximized { "Restore" } else { "Maximize" },
+                        egui::ViewportCommand::Maximized(!maximized),
+                    ),
+                    (
+                        IconKind::WinMinimize,
+                        "Minimize",
+                        egui::ViewportCommand::Minimized(true),
+                    ),
+                ];
+                for (icon, label, cmd) in caption {
+                    if caption_button(ui, icon, label).clicked() {
+                        ctx.send_viewport_cmd(cmd);
+                    }
+                }
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.add_space(8.0);
                 egui::Frame::NONE
                     .stroke(ui.visuals().widgets.inactive.bg_stroke)
                     .corner_radius(CornerRadius::same(10))

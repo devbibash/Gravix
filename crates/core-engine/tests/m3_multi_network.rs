@@ -106,7 +106,8 @@ async fn os_adapter_enumeration_and_egress_health_probe() {
 #[tokio::test]
 async fn multi_network_benchmark_proves_speedup_across_two_bound_ips() {
     require_secondary_loopback!();
-    let payload = make_payload(512 * 1024); // 512 KiB
+    // 2 MiB so the paced transfer (~1 s per IP) outweighs fixed per-run setup on slow CI runners.
+    let payload = make_payload(2 * 1024 * 1024);
     let cfg = FaultServerConfig {
         payload: payload.clone(),
         ..Default::default()
@@ -121,7 +122,7 @@ async fn multi_network_benchmark_proves_speedup_across_two_bound_ips() {
         url: server.url("/per-ip-cap"),
         connectors: vec![net_a, net_b],
         iterations: 1,
-        chunk_size_override: Some(64 * 1024), // 8 chunks
+        chunk_size_override: Some(256 * 1024), // 8 chunks
         work_dir: tmp.path().to_path_buf(),
     })
     .await;

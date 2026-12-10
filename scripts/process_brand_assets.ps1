@@ -1,8 +1,7 @@
 # Processes the user-provided brand artwork into high-DPI RGBA PNGs, multi-size Windows .ico,
 # and NSIS installer wizard bitmaps.
 param(
-    [string]$LogoJpg = "C:/Users/bibas/.gemini/antigravity/brain/0629f151-9ab1-471c-9617-9bb55f67582b/.user_uploaded/media_1796717173957_7aea767a.jpg",
-    [string]$ConvergenceJpg = "C:/Users/bibas/.gemini/antigravity/brain/0629f151-9ab1-471c-9617-9bb55f67582b/.user_uploaded/media_1796717308422_ac99905e.jpg"
+    [string]$LogoImage = (Join-Path (Split-Path -Parent $PSScriptRoot) 'assets/source/mascot.png')
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -18,9 +17,24 @@ using System.Drawing.Imaging;
 using System.IO;
 
 public static class BrandProcessor {
-    // Renders Image 1 (G + download arrow) tightly framed inside a smooth anti-aliased rounded-square tile.
+    // Square crop around the artwork's non-white pixels, padded by 6%, so the mascot fills the tile.
+    public static Rectangle ContentSquare(Bitmap src) {
+        int x0 = src.Width, y0 = src.Height, x1 = 0, y1 = 0;
+        for (int y = 0; y < src.Height; y += 2) {
+            for (int x = 0; x < src.Width; x += 2) {
+                Color c = src.GetPixel(x, y);
+                if (Math.Min(c.R, Math.Min(c.G, c.B)) < 235) {
+                    x0 = Math.Min(x0, x); y0 = Math.Min(y0, y); x1 = Math.Max(x1, x); y1 = Math.Max(y1, y);
+                }
+            }
+        }
+        int side = (int)(Math.Max(x1 - x0, y1 - y0) * 1.06f);
+        return new Rectangle((x0 + x1 - side) / 2, (y0 + y1 - side) / 2, side, side);
+    }
+
+    // Renders the Gravix mascot framed inside a smooth anti-aliased rounded-square white tile.
     public static Bitmap RenderAppIcon(Bitmap src, int outSize) {
-        Rectangle crop = new Rectangle(511 - 340, 533 - 340, 680, 680);
+        Rectangle crop = ContentSquare(src);
         Bitmap sq = new Bitmap(outSize, outSize, PixelFormat.Format32bppArgb);
         using (Graphics g = Graphics.FromImage(sq)) {
             g.Clear(Color.Transparent);
@@ -59,46 +73,6 @@ public static class BrandProcessor {
             }
         }
         return sq;
-    }
-
-    // Alpha-mattes Image 2 (3-node convergence graphic) from near-white background and downscales cleanly.
-    public static Bitmap RenderConvergenceMark(Bitmap src, int outW, int outH) {
-        Rectangle crop = new Rectangle(206, 280, 610, 446);
-        Bitmap matted = new Bitmap(crop.Width, crop.Height, PixelFormat.Format32bppArgb);
-        for (int y = 0; y < crop.Height; y++) {
-            for (int x = 0; x < crop.Width; x++) {
-                Color c = src.GetPixel(crop.X + x, crop.Y + y);
-                int minC = Math.Min(c.R, Math.Min(c.G, c.B));
-                int maxC = Math.Max(c.R, Math.Max(c.G, c.B));
-                int sat = maxC - minC;
-                if (minC >= 247 && sat < 12) {
-                    matted.SetPixel(x, y, Color.FromArgb(0, 255, 255, 255));
-                } else if (minC <= 188 || sat >= 65) {
-                    matted.SetPixel(x, y, Color.FromArgb(255, c.R, c.G, c.B));
-                } else {
-                    float a1 = (247f - minC) / (247f - 188f);
-                    float a2 = sat / 65f;
-                    float alpha = Math.Max(0.01f, Math.Min(1f, Math.Max(a1, a2)));
-                    float bg = 254f * (1f - alpha);
-                    int r = Math.Max(0, Math.Min(255, (int)Math.Round((c.R - bg) / alpha)));
-                    int g = Math.Max(0, Math.Min(255, (int)Math.Round((c.G - bg) / alpha)));
-                    int b = Math.Max(0, Math.Min(255, (int)Math.Round((c.B - bg) / alpha)));
-                    int a = Math.Max(0, Math.Min(255, (int)Math.Round(alpha * 255f)));
-                    matted.SetPixel(x, y, Color.FromArgb(a, r, g, b));
-                }
-            }
-        }
-
-        Bitmap outBmp = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
-        using (Graphics g = Graphics.FromImage(outBmp)) {
-            g.Clear(Color.Transparent);
-            g.SmoothingMode = SmoothingMode.HighQuality;
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.DrawImage(matted, new Rectangle(0, 0, outW, outH));
-        }
-        matted.Dispose();
-        return outBmp;
     }
 
     public static void WriteIco(string path, int[] sizes, Bitmap logoSrc) {
@@ -164,8 +138,7 @@ public static class BrandProcessor {
 }
 "@
 
-$logoBmp = [System.Drawing.Bitmap]::FromFile($LogoJpg)
-$convBmp = [System.Drawing.Bitmap]::FromFile($ConvergenceJpg)
+$logoBmp = [System.Drawing.Bitmap]::FromFile($LogoImage)
 
 try {
     $appLogo = [BrandProcessor]::RenderAppIcon($logoBmp, 256)
@@ -175,18 +148,18 @@ try {
     $icoPath = Join-Path $assetsDir 'app-icon.ico'
     [BrandProcessor]::WriteIco($icoPath, @(16, 24, 32, 48, 64, 128, 256), $logoBmp)
 
+    $extIcon = [BrandProcessor]::RenderAppIcon($logoBmp, 128)
+    $extIcon.Save((Join-Path $root 'extension/icon-128.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+    $extIcon.Dispose()
+
     $hdrBmpPath = Join-Path $assetsDir 'installer-header.bmp'
     $sideBmpPath = Join-Path $assetsDir 'installer-sidebar.bmp'
     [BrandProcessor]::WriteInstallerBitmaps($appLogo, $hdrBmpPath, $sideBmpPath)
 
-    # 256x186 high-res and 68x50 (~2.25x of 30x22 logical pt) pre-filtered UI texture for OpenGL linear sampling
-    $convOut = [BrandProcessor]::RenderConvergenceMark($convBmp, 256, 186)
-    $convPath = Join-Path $assetsDir 'convergence-mark.png'
-    $convOut.Save($convPath, [System.Drawing.Imaging.ImageFormat]::Png)
-
-    $convUi = [BrandProcessor]::RenderConvergenceMark($convBmp, 68, 50)
-    $convUiPath = Join-Path $assetsDir 'convergence-mark-ui.png'
-    $convUi.Save($convUiPath, [System.Drawing.Imaging.ImageFormat]::Png)
+    # 64px tile for the in-app header (shown at ~28pt, pre-filtered for linear sampling)
+    $uiLogo = [BrandProcessor]::RenderAppIcon($logoBmp, 64)
+    $uiLogo.Save((Join-Path $assetsDir 'app-logo-ui.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+    $uiLogo.Dispose()
 
     # Update assets/gravix-logo.svg with embedded base64 of the 256x256 app-logo.png
     $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($appLogoPath))
@@ -197,12 +170,9 @@ try {
 "@
     Set-Content -Path (Join-Path $assetsDir 'gravix-logo.svg') -Value $svg -Encoding UTF8
 
-    $convUi.Dispose()
-    $convOut.Dispose()
     $appLogo.Dispose()
 } finally {
     $logoBmp.Dispose()
-    $convBmp.Dispose()
 }
 
 Get-ChildItem $assetsDir | Select-Object Name, Length

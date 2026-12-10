@@ -1,10 +1,33 @@
-# Builds release gravix-ui.exe (with embedded Windows icon) and packages Gravix-Setup-0.1.0.exe via NSIS.
+# Builds release gravix-ui.exe (with embedded Windows icon) and packages target\release\Gravix-Setup.exe via NSIS.
+#
+# Code signing (optional): put your code-signing certificate in the Windows certificate store
+# (or plug in its USB token), then set its thumbprint before running this script:
+#   $env:GRAVIX_SIGN_THUMBPRINT = '<40-hex-char thumbprint>'
+# Both gravix-ui.exe and Gravix-Setup.exe are then signed with SHA-256 and an RFC 3161 timestamp.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+$thumb = $env:GRAVIX_SIGN_THUMBPRINT
+$signtool = $null
+if ($thumb) {
+    $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+    if (-not $signtool) {
+        $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+    }
+    if (-not $signtool) { throw 'GRAVIX_SIGN_THUMBPRINT is set but signtool.exe was not found; install the Windows SDK.' }
+}
+
+function Invoke-Sign([string]$file) {
+    if (-not $signtool) { Write-Warning "Not signing $file (GRAVIX_SIGN_THUMBPRINT not set)"; return }
+    & $signtool sign /sha1 $thumb /fd sha256 /tr http://timestamp.digicert.com /td sha256 /d 'Gravix Downloader' $file
+    if ($LASTEXITCODE -ne 0) { throw "signing $file failed" }
+}
+
 cargo build --release -p gravix-app-ui
 if ($LASTEXITCODE -ne 0) { throw 'cargo build --release -p gravix-app-ui failed' }
+Invoke-Sign (Join-Path $root 'target\release\gravix-ui.exe')
 
 $makensis = Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
 if (-not $makensis) {
@@ -20,5 +43,8 @@ Write-Host "Packaging installer with $makensis..."
 & $makensis (Join-Path $root 'installer\gravix.nsi')
 if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
 
-Get-Item (Join-Path $root 'target\release\gravix-ui.exe'), (Join-Path $root 'target\release\Gravix-Setup-0.1.0.exe') |
-    Select-Object FullName, Length, LastWriteTime
+$setup = Join-Path $root 'target\release\Gravix-Setup.exe'
+Invoke-Sign $setup
+
+Get-Item (Join-Path $root 'target\release\gravix-ui.exe'), $setup | Select-Object FullName, Length, LastWriteTime
+Write-Host "SHA-256: $((Get-FileHash $setup -Algorithm SHA256).Hash)"

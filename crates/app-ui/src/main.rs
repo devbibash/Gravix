@@ -20,18 +20,23 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
-fn load_app_icon() -> Option<egui::IconData> {
-    const PNG_BYTES: &[u8] = include_bytes!("../../../assets/app-logo.png");
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(PNG_BYTES));
+/// Decodes an embedded PNG into straight (unpremultiplied) RGBA8 pixels.
+pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     buf.truncate(info.buffer_size());
+    Some((buf, info.width, info.height))
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let (rgba, width, height) = decode_png_rgba(include_bytes!("../../../assets/app-logo.png"))?;
     Some(egui::IconData {
-        rgba: buf,
-        width: info.width,
-        height: info.height,
+        rgba,
+        width,
+        height,
     })
 }
 
@@ -82,6 +87,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Gravix Downloader")
+        // The app header doubles as the title bar (drag, double-click, window buttons).
+        .with_decorations(false)
         .with_inner_size([1180.0, 740.0])
         .with_min_inner_size([860.0, 540.0]);
     if let Some(icon) = load_app_icon() {
